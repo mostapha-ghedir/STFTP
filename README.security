@@ -1,0 +1,88 @@
+Starting in version 6.2, tftp-hpa has a --path-prefix option to
+prepend a path string to the requested file *after* remapping and
+filename validation. This may be used as an alternative to -s that
+does not require the daemon to be run as root, but make sure that all
+implications of this are understood, such as the consequences of
+symbolic links.
+
+The --normalize option can be used to add a slash to the beginning of the
+client's requested path if the client did not include one already, and
+to handle "." and ".." filename options.
+
+On Linux systems with openat2(2), then new --jail option supports
+functionality similar to --secure without requiring the daemon to run
+as root.
+
+		=======================================
+
+Starting in version 6.0, tftp-hpa no longer supports using tcpwrappers
+for client permit/denial. If this is desired, use kernel-level
+firewalling on the TFTP listen port.
+
+As TFTP only uses the listen port for the request packet, the
+performance cost is neglible, and far less than having tftpd search
+the tcpwrapper configuration.
+
+		=======================================
+
+Starting in version 0.27, tftp-hpa has the option of a "use Unix
+permissions" mode.  In this mode, tftpd can access any file accessible
+by the tftpd effective user, specified via the -u option.  This means
+that files no longer need to be set to o+r or o+w.
+
+If file creation is enabled (via the -c option), the -p option also
+changes the default umask from 0 (anyone can read or write) to
+"unchanged" (inherited from the calling process.)  The -U option can
+be used to override the default umask; this is recommended.
+
+The sanest setup, from a security standpoint, for tftpd to run in is
+probably the following:
+
+1. Create a separate "tftpd" user and group only used for tftpd;
+2. Have all your boot files in a single directory tree (usually called
+   /tftpboot).
+3. Specify "-p -u tftpd -s /tftpboot" on the tftpd command line; if
+   you want clients to be able to create files use
+   "-p -c -U 002 -u tftpd -s /tftpboot" (replace 002 with whatever
+   umask is appropriate for your setup.)
+
+When the -s (chroot) option is used, tftpd needs to be started as
+root. On Linux (at least), restricted mount trees and socket
+activation (via inetd or systemd) set up before tftpd is even started
+can avoid the need to run as root at all.
+
+		=======================================
+
+Starting in version 0.17, tftp-hpa operates in genuine "wait" mode,
+which means that an in.tftpd process hangs around for some time after
+the last service request has arrived.  This speeds up servicing a
+subsequent request, which apparently has been a problem in the past,
+resulting in "request storms" as the client keeps retrying, resulting
+in multiple connections on the server which the client has already
+abandoned.
+
+This also means that spawning tftp via tcpd is useless (in fact, this
+indirection seems to be part of the reason for these "request
+storms.")  Instead, tftp-hpa supports calling the tcpwrapper library
+directly.  Thus, if your /etc/inetd.conf looks like this (all on one
+line):
+
+tftp	dgram	udp	wait	root	/usr/sbin/tcpd
+/usr/sbin/in.tftpd -s /tftpboot -r blksize
+
+... it's better to change to ...
+
+tftp	dgram	udp	wait	root	/usr/sbin/in.tftpd
+in.tftpd -s /tftpboot -r blksize
+
+You should make sure that you are using "wait" option in tftpd; you
+also need to have tftpd spawned as root in order for chroot (-s) to
+work.  tftpd automatically drops privilege and changes user ID to
+"nobody" by default; the appropriate user ID for tftpd can be
+specified with the -u option (e.g. "-u tftpuser").
+
+If you are running a busy boot server, I would suggest to instead use
+kernel-based firewalling rules, and to compile tftpd without
+tcpwrapper support, in order to provide significantly better
+performance.  To do so, specify the --without-tcpwrappers option to
+configure when compiling; see the INSTALL.tftp file for more information.

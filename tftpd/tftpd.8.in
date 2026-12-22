@@ -1,0 +1,965 @@
+.\" -*- nroff -*- --------------------------------------------------------- *
+.\"
+.\" SPDX-License-Identifier: BSD-4-Clause-UC
+.\"
+.\" Copyright (c) 1990, 1993, 1994
+.\"     The Regents of the University of California.  All rights reserved.
+.\"
+.\" Copyright 2001-2009, 2026 H. Peter Anvin - All Rights Reserved
+.\"
+.\"----------------------------------------------------------------------- */
+.TH TFTPD 8 "20 September 2026" "tftp-hpa @@VERSION@@" "System Manager's Manual"
+
+.SH NAME
+.B tftpd
+\- Trivial File Transfer Protocol server
+
+.SH SYNOPSIS
+.B in.tftpd
+.RI [ options... ]
+.I directory...
+
+.SH DESCRIPTION
+.B tftpd
+is a server for the Trivial File Transfer Protocol.  The TFTP protocol
+is extensively used to support remote booting of diskless devices.
+The server can be run as a standalone daemon or it can be started by
+.MR inetd 8 ,
+.MR xinetd 8 ,
+or
+.MR systemd 1 .
+.PP
+.I directory...
+should specify one or more directories to which
+.B tftpd
+may have access. Note that if the
+.B \-\-path-prefix
+option (see below) has been specified, the directory names listed
+should not include the
+.I prefix
+itself.
+.PP
+The directory names must follow the rules described under
+\fBPATH VALIDATION\fP, or they will be rejected; notably they must
+begin with
+.RB \\[lq] / \\[rq]
+and may not contain
+.RB \\[lq] . \\[rq]
+or
+.RB \\[lq] .. \\[rq]
+components.
+.PP
+.RB \\[lq] / \\[rq]
+is only allowed as a
+.I directory
+in conjunction with the
+.B \-\-path-prefix
+option.
+
+.SH OPTIONS
+.PP
+Some options are configurable at compile time and may not be available
+on any one specific system. Run
+.B tftpd
+with the
+.B \-V
+option to see which specific options are available on your system.
+.TP
+\fB\-4\fP, \fB\-\-ipv4\fP
+Connect with IPv4 only, even if IPv6 support was compiled in.
+.TP
+\fB\-6\fP, \fB\-\-ipv6\fP
+Connect with IPv6 only, if compiled in.
+.TP
+\fB\-l\fP, \fB\-\-listen\fP
+Run the server in standalone (listen) mode, rather than run from
+a service daemon. In standalone mode, the
+.B \-\-address
+option can be used to specify a specific local address or port to
+listen to and the
+.B \-\-port
+can be used to specify a default listen port.
+.TP
+\fB\-L\fP, \fB\-\-foreground\fP
+Similar to
+.B \-\-listen
+but do not detach from the foreground process.  Implies
+.BR \-\-listen .
+.TP
+\fB\-a\fP, \fB\-\-address\fP \fI[address][:port]\fP
+Specify a specific
+.I address
+and
+.I port
+to listen to when running in standalone mode (with the
+.B \-\-listen
+or
+.B \-\-foreground
+options.) Numeric IPv6 adresses must be enclosed in square brackets
+to avoid ambiguity with the optional
+.I port
+information.
+.IP
+If no
+.I address
+is specified, the default is to listen to all local addresses.
+.IP
+.I port
+can be either a decimal number between 1 and 65535, or a service name
+specified in the
+.MR services 5
+database. If no
+.I port
+is specified, the default is used; see the
+.B \-\-service
+option.
+.IP
+The
+.B \-\-address
+option may be specified multiple times, and if the
+.I address
+is a host name that resolves to multiple addresses,
+.B tftpd
+will bind to all of them.
+.TP
+\fB\-S\fP, \fB\-\-service\fP, \fB\-\-port\fP \fIport\fP
+Specify the port/service name to use in standalone mode unless a
+.I port
+is explicitly specified in the
+.B \-\-address option. Regardless of which name is used for the option, the
+.I port
+can be either a decimal number or a service name specified in the
+.MR services 5
+database. The default is "tftp".
+.TP
+\fB\-c\fP, \fB\-\-create\fP
+Allow new files to be created.  By default,
+.B tftpd
+will only allow upload of files that already exist.  Files are created
+with default permissions allowing anyone to read or write them, unless
+the
+.B \-\-permissive
+or
+.B \-\-umask
+options are specified.
+.TP
+\fB\-\-ro\fP, \fB\-\-read-only\fP
+Disable all upload functionality, no matter what the filesystem
+permissions are set to. All write requests will be denied immediately.
+.TP
+\fB\-\-max-upload\fP, \fB\-\-max-size\fP \fIsize\fP
+Limit uploads to at most \fIsize\fP bytes. A write request that includes
+an RFC 2349 \fBtsize\fP value greater than \fIsize\fP is denied immediately.
+Uploads without \fBtsize\fP, or whose data exceeds their specified
+\fBtsize\fP, are terminated with an error. A \fIsize\fP of zero is
+equivalent to \fB\-\-read-only\fP.
+.TP
+\fB\-s\fP, \fB\-\-secure\fP, \fB\-\-chroot\fP
+Change root directory on startup using
+.MR chroot 2 .
+This means the remote host does not
+need to pass along the directory as part of the transfer, and may add
+security.  When
+.B \-\-secure
+is specified, exactly one
+.I directory
+should be specified on the command line.
+.IP
+Note that when
+.B \-\-secure
+is used, none of the path name checks
+described under
+.I "PATH VALIDATION"
+below are performed unless
+.B \-\-validate
+is also specified; any desired checks will have to be implemented
+using explicit remap rules.
+.IP
+Using
+.B \-\-secure
+requires
+.B tftpd
+to be started out as root, and run as root for a considerable amount
+of time. Consider very carefully if this is genuinely desirable as
+oppposed to running the daemon as an unprivileged user and using the
+.BR \-\-map-file ,
+.BR \-\-normalize ,
+and/or
+.B \-\-path-prefix
+options instead, or if supported on your system, the
+.B \-\-jail
+option.
+.TP
+\fB\-j\fP, \fB\-\-jail\fP
+Resolve file names under a virtual root directory. This is an
+alternative to
+.B \-\-secure
+which may allow the daemon to not be started as root, but requires
+that the
+.MR openat2 2
+system call to be supported on the running system; as of September
+2026 this is only supported on newer Linux systems. If your system
+does not support
+.B \-\-jail
+it exits with an error message. When
+.B \-\-jail
+is specified, exactly one
+.I directory
+should be specified on the command line.
+.IP
+Note that when
+.B \-\-jail
+is used, none of the path name checks
+described under
+.I "PATH VALIDATION"
+below are performed unless
+.B \-\-validate
+is also specified; any desired checks will have to be implemented
+using explicit remap rules.
+.TP
+\fB\-\-validate\fP
+Perform path validation even if
+.B \-\-secure
+or
+.B \-\-jail
+are used. Normally path validation is only performed when neither of
+those options are specified. See
+.I "PATH VALIDATION" below.
+.TP
+\fB\-\-path-prefix\fP \fIprefix\fP
+Prepends \fIprefix\fP to the local filesystem path
+.I after
+filename remapping and path validation (see below) have taken
+place.
+.B tftpd
+verifies that
+\fIprefix\fP
+refers to an existing directory, but performs no other validity or
+permissions checks.
+.IP
+If the
+.B \-\-secure
+or
+.B \-\-jail
+option is used,
+.I prefix
+is instead prepended to the root path; in other words:
+.IP
+.B \-\-path-prefix
+/var/lib
+.B \-\-secure
+/tftpboot
+.IP
+is exactly equivalent to:
+.IP
+.B \-\-secure
+/var/lib/tftpboot
+.TP
+\fB\-u\fP, \fB\-\-user\fP \fIusername\fP
+Specify the username which
+.B tftpd
+will run as; the default is "nobody".  The user ID, group ID, and (if
+possible on the platform) the supplementary group IDs will be set to
+the ones specified in the system permission database for this
+username.
+.TP
+\fB\-U\fP, \fB\-\-umask\fP \fIumask\fP
+Sets the \fIumask\fP for newly created files to the specified value.
+The default is zero (anyone can read or write) if the
+.B \-\-permissive
+option is not specified, or inherited from the invoking process if
+.B \-\-permissive
+is specified.
+.IP
+See
+.MR umask 2 .
+.TP
+\fB\-p\fP, \fB\-\-permissive\fP
+Perform no additional permissions checks above the normal
+system-provided access controls for the user specified via the
+.B \-\-user
+option.
+.TP
+\fB\-P\fP, \fB\-\-pidfile\fP \fIpidfile\fP
+When run in standalone mode, write the process ID of the listening
+server into \fIpidfile\fP.  On normal termination (SIGTERM, SIGINT, or
+inactivity timeout) the pid file is automatically removed.
+.TP
+\fB\-t\fP, \fB\-\-timeout\fP \fItimeout\fP
+How long, in seconds, to wait for a connection before terminating the
+server. Typically when run from a service daemon, the service daemon
+will then respawn the server if a new connection arrives.
+.IP
+The default is 0 (unlimited) if run standalone, otherwise 900 (15 minutes.)
+.TP
+\fP\fB\-T\fP, \fB\-\-retransmit\fP \fItimeout\fP
+Determine the default packet timeout, in microseconds, before a packet
+is retransmitted.  This can be modified by the client if the
+.B timeout
+or
+.B utimeout
+option is negotiated.  The default is 1000000 (1 second.)
+.IP
+For subsequent retransmissions of the same packet,
+.B tftpd
+applies exponential backoff as required by
+RFC 1123.
+.TP
+\fB\-m\fP, \fB\-\-map-file\fP \fIremap-file\fP
+Specify the use of filename remapping.  The
+.I remap-file
+is a file containing the remapping rules, if compiled in.
+See the section on filename remapping below.
+.TP
+\fB\-\-map-steps\fP \fIsteps\fP
+Specify the number of remapping rules that may be executed before the
+filename mapping fails.  The default is 4096.
+.TP
+\fB\-\-map-test\fP \fIinputfile\fP
+Read the lines in the file \fIinputfile\fP and process each of them as
+if they were a file name received from a client. Each valid
+rewritten filename is then written to standard output, and
+.B tftpd terminates.
+.IP
+Implies
+.BR "\-\-stderr \-\-foreground" .
+.IP
+Use the
+.B \-\-ipv4
+and
+.B \-\-ipv6
+options to simulate an IPv4 or IPv6 client. If
+.B \-\-create
+is included on the command line, simulate a PUT (WRQ) request,
+otherwise simulate a GET (RRQ) request.
+.IP
+If the
+.B \-\-normalize
+option is used, the output will also be normalized.
+.TP
+\fB\-\-normalize\fP[=\fImode\fP]
+Normalize the path name. If remapping is used, normalization is
+applied after remapping.
+.I mode
+can be
+.BR none ,
+.BR root ,
+or
+.BR path .
+.IP
+If
+.I mode
+is
+.BR none ,
+no normalization is done. This is the default.
+.IP
+If
+.I mode
+is
+.BR root ,
+then a leading slash is prepended if there is none.
+.IP
+If
+.I mode
+is
+.BR path ,
+then a leading slash is prepended if there is none, duplicate slashes
+and
+.RB \\[lq] . \\[rq]
+pathname components are removed, and
+.RB \\[lq] .. \\[rq]
+pathname components are removed together with the previous pathname
+component, if one exists. This is the default if
+.I mode
+is not specified. Note that the actual file system contents are not
+examined; thus, symbolic links or missing directories are not taken
+into account.
+.IP
+This option can be used with
+.B \-\-path-prefix
+to obtain an effect similar to
+.B \-\-secure
+or
+.B \-\-jail
+without needing a full remap file. See "FILENAME PROCESSING" below.
+.TP
+\fB\-v\fP, \fB\-\-verbose\fP
+Increase the logging verbosity of
+.BR tftpd .
+This flag can be specified multiple times for even higher verbosity.
+.TP
+\fB\-\-verbosity\fP \fIvalue\fP
+Set the verbosity value to \fIvalue\fP. This is equivalent to
+specifying the
+.B \-v
+option
+.I value
+times.
+.TP
+\fB\-r\fP, \fB\-\-refuse\fP, \fB\-\-reject\fP \fItftp-option\fP
+Indicate that a specific RFC 2347 TFTP option should never be
+accepted, even if requested by the client. This can be used to work
+around broken clients.
+.TP
+\fB\-\-refuse\-all\fP, \fB\-\-reject-all\fP
+Disable all RFC 2347 options.  Requests containing options proceed
+directly to the normal TFTP data stage without an option acknowledgment.
+.TP
+\fB\-B\fP, \fB\-\-blocksize\fP \fImax-block-size\fP
+Specifies the maximum permitted block size.  The permitted range for
+this parameter is from 512 to 65464, or it can be specified as
+.RB \\[lq] mtu \\[rq],
+or \[lq]\fBmtu-\fP\fIslack\fP\[rq].
+When
+.B mtu
+is specified,
+.B tftpd
+will try to query the maximum transmission unit (MTU) from the kernel
+and size the maximum block size accordingly. If
+.I slack
+is specified, the MTU value will be adjusted downward by
+.I slack
+bytes.
+.IP
+Some embedded clients request large block sizes and yet do not handle
+fragmented packets correctly; for that reason
+\fB\-\-blocksize mtu\fP
+is recommended if you might have these kinds of clients on your network.
+.TP
+\fB\-W\fP, \fB\-\-windowsize\fP \fImax-window-size\fP
+Specifies the maximum accepted RFC 7440 \fBwindowsize\fP option value.
+The permitted range is from 1 to 32768. A client request exceeding
+this limit is reduced to this value.  If the resulting window is one
+block, the \fBwindowsize\fP option is not returned and the transfer
+uses normal lockstep operation.
+.IP
+The compile-time default is set by the \fBTFTPD_MAX_WINDOWSIZE\fP
+configure variable and defaults to 256.
+.TP
+\fB\-\-window-bytes\fP \fImax-window-bytes\fP
+Limits the negotiated window such that the negotiated block size
+multiplied by the window size does not exceed \fImax-window-bytes\fP.
+A value of zero, the default, disables this limit.  A limit that permits
+fewer than two blocks causes the server to use normal lockstep operation
+instead of returning a \fBwindowsize\fP option.
+.IP
+The compile-time default is set by the \fBTFTPD_MAX_WINDOWBYTES\fP
+configure variable) and defaults to 4194304 (4 MiB).
+.TP
+\fB\-R\fP, \fB\-\-port-range\fP, \fB\-\-ports\fP \fImin-port:max-port\fP
+Force the server port number (the Transaction ID) to be in the
+specified range of port numbers. This can be used to make filewall
+rules or packet tracing easier.
+.IP
+The
+.I min-port
+and
+.I max-port
+values must be decimal numbers between 1 and 65535.
+.TP
+\fB\-\-syslog\fP
+Send log messages to syslog. This is the default.
+.TP
+\fB\-\-stderr\fP[=\fIformat\fP]
+Send log messages to standard error instead of syslog. The optional
+.RI  = format
+is shorthand for
+\[lq]\fB\-\-stderr\fP \fB\-\-logformat\fP \fIformat\fP\[rq].
+.TP
+\fB\-\-stdout\fP[=\fIformat\fP]
+Send log messages to standard output instead of syslog. The optional
+.RI  = format
+is shorthand for
+\[lq]\fB\-\-stdout\fP \fB\-\-logformat\fP \fIformat\fP\[rq].
+.TP
+\fB\-\-logfile\fP \fIfile\fP
+Send log messages to \fIfile\fP instead of syslog. The file is opened
+for appending, and created with mode 0644 if it does not exist. If
+.B tftpd
+is running in standalone (listening) mode, the file will be closed and
+reopened if SIGHUP is received, to allow log file rotation.
+.TP
+\fB\-\-logformat\fP \fIformat\fP
+Set the log output format. The currently defined log formats are:
+.RS
+.TP
+\fBhuman\fP
+Use human-readable priority tags. This is the default.
+.TP
+\fBtag\fP
+Use machine-readable priority tags.
+.RE
+.IP
+Since syslog generates its own tags,
+.B \-\-logformat
+does not apply to syslog output.
+.TP
+\fB\-\-systemd\fP
+Use
+.B systemd
+socket activation. This option is only used in a
+.B systemd
+unit file. See
+.MR systemd.socket 5 .
+.IP
+This also makes the
+.B tftpd
+process run in the foreground, as if the
+.B \-\-foreground
+option had been specified, but unlike the
+.B \-\-foreground
+option it does not change the default for the
+.B \-\-timeout
+option.
+.TP
+\fB\-V\fP, \fB\-\-version\fP
+Print the version number and configuration to standard output, then
+exit gracefully. No daemon process is started and no listening sockets
+are set up.
+
+.SH "RFC 2347 OPTION NEGOTIATION"
+This version of
+.B tftpd
+supports RFC 2347 option negotation.  Currently implemented options
+are:
+.TP
+\fBblksize\fP (RFC 2348)
+Set the transfer block size to anything less than or equal to the
+specified option.  This version of
+.B tftpd
+can support any block size up to the theoretical maximum of 65464
+bytes.
+.TP
+\fBblksize2\fP (nonstandard)
+Set the transfer block size to anything less than or equal to the
+specified option, but restrict the possible responses to powers of 2.
+The maximum is 32768 bytes (the largest power of 2 less than or equal
+to 65464.)
+.TP
+\fBtsize\fP (RFC 2349)
+Report the size of the file that is about to be transferred.  This
+version of
+.B tftpd
+only supports the
+.B tsize
+option for binary (octet) mode transfers. For upload (write)
+transactions, it is acknowledged unchanged and, if
+.B \-\-max-upload
+is specified, used to enforce the upload limit.
+.TP
+\fBtimeout\fP (RFC 2349)
+Set the time before the server retransmits a packet, in seconds.
+.TP
+\fButimeout\fP (nonstandard)
+Set the time before the server retransmits a packet, in microseconds.
+.TP
+\fBwindowsize\fP (RFC 7440)
+Set the number of data blocks sent before an acknowledgment is required.
+The maximum value is set by the
+.B \-\-windowsize
+and
+.B \-\-window-bytes
+options.  A window can be retransmitted in whole or in part depending
+on the specific acknowledgement packets received from the client.
+.TP
+\fBrollover\fP (nonstandard)
+Set the block number to resume at after a block number rollover.  The
+default and recommended value is 0, but some clients expect 1 instead.
+.PP
+This version of
+.B tftpd
+only accepts 0 and 1 as valid rollover values.
+.TP
+\fBcookie\fP (nonstandard)
+The
+.B cookie
+option accepts an arbitrary string of up to 255 bytes, and echoes it
+back to the client as part of the reply (OACK) packet. The cookie
+string can be used:
+.IP "1." 4n
+By the client, to identify that the reply packet matches the request
+packet. Standard TFTP makes this difficult, because the TFTP server
+normally returns the initial response using a different port number,
+and under some circumstances even a different IP address.
+.IP "2." 4n
+By the server, to detect duplicate reception (due to retransmission)
+of request packets, as opposed to a new transmission session.
+.PP
+The
+.B \-\-refuse
+option can be used to disable specific options; this may be necessary
+to work around bugs in specific TFTP client implementations.  For
+example, some TFTP clients have been found to request the
+.B blksize
+option, but crash with an error if they actually get the option
+accepted by the server.
+.PP
+The
+.B \-\-refuse-all
+option disables
+.I all
+TFTP options, and thus the server will never return an OACK packet.
+
+.SH "FILENAME PROCESSING"
+The filename requested by the server goes through the following steps,
+in this order:
+.PP
+.IP "1." 4n
+If the
+.B \-\-map-file
+option is used, filename remapping. See "FILENAME REMAPPING" below.
+.IP "2." 4n
+If the
+.B \-\-normalize
+option is used, filename normalization. See the
+.B \-\-normalize
+option above.
+.IP "3." 4n
+If the
+.B \-\-secure
+or
+.B \-\-jail
+options are
+.I not
+used, or the
+.B \-\-validate
+option is specified, path validation. See "PATH VALIDATION" below.
+.IP "4." 4n
+If the
+.B \-\-path-prefix
+option is used, the path prefix is prepended.
+
+.SH "FILENAME REMAPPING"
+The
+.B \-\-map-file
+option specifies a file which contains filename remapping rules.  Each
+non-comment line (comments begin with hash marks,
+.BR # )
+contains either a label, preceeded by a colon:
+.IP
+\fB:\fP\fIlabel\fP
+.PP
+or an
+.IR operation ,
+specified below, followed by an extended regular expression
+.I regex
+(see
+.MR regex 7 ),
+and optionally a
+.IR "replacement pattern" .
+The operation indicated by
+.I operation
+is performed if the
+.I regex
+matches all or part of the filename.  Rules are processed from the top
+down, and by default, all rules are processed even if there is a
+match.
+.PP
+Sometimes it is useful to have a rule that \fIalways\fP matches, in
+that case, the regular expression:
+.IP
+.B ^
+.PP
+(a single caret symbol) can be used.
+.PP
+The
+.I operation
+can be any valid combination of the following characters:
+.TP
+.B r
+Replace the substring matched by
+.I regex
+by the
+.IR "replacement pattern" .
+The replacement pattern may contain escape sequences; see below.
+.br
+\fBr\fP cannot be used with \fB~\fP, \fBa\fP, or \fBj\fP.
+.TP
+.B g
+Repeat the replacement until it no longer matches, searching the whole
+string, including replacements, from the beginning each time.
+.br
+\fBg\fP is always used with \fBr\fP.
+.TP
+.B gg
+Repeat the replacement until it no longer matches, but only on the portion
+of the string that has not yet been matched, similar to how the
+.B s
+command with the
+.B g
+option works in
+.MR sed 1 .
+.br
+\fBgg\fP is always used with \fBr\fP.
+.TP
+.B i
+Match the
+.I regex
+case-insensitively.  By default it is case sensitive.
+.TP
+.B e
+If this rule matches, end rule processing after executing the rule.
+.br
+\fBe\fP cannot be used with \fBa\fP, \fBE\fP, \fBj\fP, or \fBs\fP.
+.TP
+.B E
+If this rule matches,
+\fIand the result matches a filename that can be transferred\fP,
+end rule processing after executing the rule. If this is used with
+.BR r ,
+then if the substitution does \fInot\fP result in a valid filename,
+the substitution is undone.
+.br
+\fBE\fP cannot be used with \fBa\fP, \fBe\fP, \fBj\fP, or \fBs\fP.
+.TP
+.B s
+If this rule matches, start rule processing over from the very first
+rule after executing this rule.
+.br
+\fBs\fP cannot be used with \fBa\fP, \fBe\fP, \fBE\fP, or \fBj\fP.
+.TP
+.B a
+If this rule matches, refuse the request and send an access denied
+error to the client.
+.br
+\fBa\fP cannot be used with \fBe\fP, \fBE\fP, \fBj\fP, \fBr\fP, or
+\fBs\fP.
+.TP
+.B j
+If this rule matches, jump to the label specified by \fIreplacement pattern\fP.
+.TP
+.B G
+This rule applies to GET (RRQ) requests only.
+.TP
+.B P
+This rule applies to PUT (WRQ) requests only.
+.TP
+.B 4
+This rule applies to IPv4 sessions only.
+.TP
+.B 6
+This rule applies to IPv6 sessions only.
+.TP
+.B ~
+Inverse the sense of this rule, i.e. execute the
+.I operation
+only if the
+.I regex
+.I doesn't
+match.
+.br
+\fB~\fP cannot be used with \fBr\fP.
+.PP
+The following escape sequences are recognized as part of a
+.IR "replacement pattern" :
+.TP
+\fB\\0\fP
+The entire string matched by the
+.IR regex .
+.TP
+\fB\\1\fP to \fB\\9\fP
+The strings matched by each of the first nine parenthesized
+subexpressions,
+.BR ( ... ) ,
+of the
+.I regex
+pattern.
+.TP
+\fB\\i\fP
+The IP address of the requesting host, in dotted-quad notation for
+IPv4 (e.g. 192.0.2.169) or conventional colon form for IPv6
+(e.g. 2001:db8::1).
+.TP
+\fB\\x\fP
+The IP address of the requesting host, in expanded hexadecimal
+notation (e.g. C00002A9 for IPv4, or 20010DB8000000000000000000000001
+for IPv6).
+.TP
+\fB\\\\\fP
+Literal backslash.
+.TP
+\fB\\\fP\fIwhitespace\fP
+Literal whitespace.
+.TP
+\fB\\#\fP
+Literal hash mark.
+.TP
+\fB\\U\fP
+Turns all subsequent letters to upper case.
+.TP
+\fB\\L\fP
+Turns all subsequent letters to lower case.
+.TP
+\fB\\E\fP
+Cancels the effect of \fB\\U\fP or \fB\\L\fP.
+.PP
+If the mapping file is changed, you need to send
+.B SIGHUP
+to any outstanding
+.B tftpd
+process.
+
+.SH "PATH VALIDATION"
+If the
+.B \-\-secure
+or
+.B \-\-jail
+options are
+.I not
+given on the command line, or the
+.B \-\-validate
+option
+.I is
+given,
+.B tftpd
+will perform the following validation and canonicalization of the final path
+name, before verifying that the path falls inside one of the
+directories specified on the command line (similarly canonicalized):
+.IP "1." 4n
+The path name must begin with
+.RB \\[lq] / \\[rq].
+.IP "2." 4n
+The path must not contain
+.RB \\[lq] . \\[rq]
+or
+.RB \\[lq] .. \\[rq]
+components.
+.IP "3." 4n
+The path name must not contain ASCII control characters (0-31).
+.IP "4." 4n
+Consecutive and terminal slashes are removed.
+.IP "5." 4n
+On Windows platforms, the characters
+.B < > : \[dq] \(rs | ? *
+that are invalid in filenames are prohibited. Only forward slashes
+.RB (\\[lq] / \\[rq])
+are permitted as a path separator. A path
+name component cannot end in a
+.RB \\[lq] . \\[rq]
+or space character, and each path name component is checked against the
+list of hard-coded Windows reserved filenames.
+.PP
+Validation and canonicalization are performed
+.I after
+filename remapping, if remapping is used.
+.PP
+If the
+.B \-\-path-prefix
+option is specified, then the path prefix is prepended
+.I after
+path validation has taken place.
+.PP
+When
+.B \-\-secure
+or
+.B \-\-jail
+is used, no path validation is performed by
+.B tftpd
+itself.
+
+.SH "SECURITY"
+The use of TFTP services does not require an account or password on
+the server system.  Due to the lack of authentication information,
+.B tftpd
+will allow only publicly readable files (o+r) to be accessed, unless the
+.B \-\-permissive
+option is specified.  Files may be written only if they already exist
+and are publicly writable, unless the
+.B \-\-create
+option is specified.  Note that this extends the concept of ``public''
+to include all users on all hosts that can be reached through the
+network; this may not be appropriate on all systems, and its
+implications should be considered before enabling TFTP service.
+.PP
+If there is no need for the server to accept write (upload) requests,
+it is a good idea to specify the
+.B \-\-read-only
+command line option to prevent any accidental setting of filesystem
+permissions to inadvertently allow uploads.
+.PP
+It is strongly recommended to use some kind of firewall or
+packet-filter solution to restrict access to the TFTP port. TFTP only
+uses the TFTP port itself for the initial (request) packet, and so the
+cost of such a filter is neglible.
+.PP
+The server should be set to run as the user with the lowest possible
+privilege; please see the
+.B \-\-user
+flag.  It is strongly recommended to set up a specific user account for
+.BR tftpd ,
+rather than letting it run as "nobody", to guard against privilege
+leaks between applications.
+.PP
+Access to files is restricted by the list of directories passed to
+.B tftpd
+on the command line. Alternatively, the
+.B \-\-secure
+or
+.B \-\-jail
+flag can be used to set up a virtual root environment for the server
+to run in once a connection has been set up.
+.PP
+The filename mapping facility
+.RB ( \-\-map-file
+flag) support can be used to provide fine-grained control of
+permissions as well handle nonstandard path names requested by
+clients, such as Windows clients expecting to be able to use
+.B \(rs
+as path separators.
+.PP
+Make sure to examine the "FILENAME PROCESSING" flow to ensure than the
+path names actually processed are the ones intended.
+
+.SH "CONFORMING TO"
+RFC 1123,
+.IR "Requirements for Internet Hosts \- Application and Support" .
+.br
+RFC 1350,
+.IR "The TFTP Protocol (revision 2)" .
+.br
+RFC 2347,
+.IR "TFTP Option Extension" .
+.br
+RFC 2348,
+.IR "TFTP Blocksize Option" .
+.br
+RFC 2349,
+.IR "TFTP Timeout Interval and Transfer Size Options" .
+.br
+RFC 7440,
+.IR "TFTP Windowsize Option"
+
+.SH "AUTHOR"
+This version of
+.B tftpd
+is maintained by H. Peter Anvin <hpa@zytor.com>.  It was derived from,
+but has substantially diverged from, an OpenBSD source base, with
+added patches by Markus Gutschke and Gero Kulhman.
+
+.SH "BUGS"
+TFTP is an incredibly inefficient protocol, even with the
+.B windowsize
+option enabled. These inefficiencies are inherent in the protocol and
+can be partially worked around, but never fixed. Its only
+justification is that an embedded TFTP client can be implemented in an
+extremely small ROM.
+.PP
+Embedded TCP stacks are now readily available, and generally occupy
+less storage than the hardware driver layer. Vendors of embedded
+network hardware should strongly consider using a simple TCP-based
+protocol such as HTTP/1.0 instead.
+.PP
+\[lq]Those who do not understand TCP are condemned to reimplement it,
+poorly, at the wrong level.\[rq]
+
+.SH "SEE ALSO"
+.MR tftp 1 ,
+.MR chroot 2 ,
+.MR openat2 2 ,
+.MR umask 2 ,
+.MR services 5 ,
+.MR systemd.socket 5 ,
+.MR systemd.unit 5 ,
+.MR regex 7 ,
+.MR inetd 8 ,
+.MR xinetd 8 .
