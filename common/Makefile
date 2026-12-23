@@ -24,6 +24,10 @@ $(LIB): $(OBJS)
 $(OBJS): tftpsubs.h
 tftp-xfer.$(O): tftp-xfer.h
 tftp-io.$(O): tftp-io.h tftp-xfer.h
+monocypher.$(O): crypto/monocypher.c
+	$(CC) $(CFLAGS) -c crypto/monocypher.c -o $@
+blake2s-ref.$(O): crypto/blake2s-ref.c
+	$(CC) $(CFLAGS) -c crypto/blake2s-ref.c -o $@
 
 install:
 

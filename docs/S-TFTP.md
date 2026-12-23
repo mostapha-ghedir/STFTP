@@ -1,4 +1,4 @@
-# S-TFTP Specification (v0.3 + approved change)
+# S-TFTP Specification (v0.4)
 
 ## Goal
 Optional security extension to TFTP: mutual authentication, confidentiality,
