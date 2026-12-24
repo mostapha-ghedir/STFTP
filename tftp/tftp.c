@@ -161,15 +161,16 @@ static int client_xfer_recv(void *vctx, void *packet, int length)
 
 #ifdef HAVE_STFTP
     if (sec.s.active) {
-        static uint8_t wire[STFTP_MAX_WIRE];
         int n;
 
+        if (!sec.s.rx && stftp_reserve(&sec.s, 0))
+            return -1;
         do {
-            n = client_recv_time(wire, sizeof wire, &ctx->from,
+            n = client_recv_time(sec.s.rx, sec.s.cap, &ctx->from,
                                  &ctx->timeout);
             if (n < 0)
                 return n;
-            n = stftp_deliver(&sec.s, wire, n, packet, length);
+            n = stftp_deliver(&sec.s, n, packet, length);
         } while (n < 0);        /* drop unauthenticated packets */
         return n;
     }
@@ -481,6 +482,12 @@ int tftp_sendfile(int fd, const char *name, const char *mode)
     }
 
     xfree(req);
+#ifdef HAVE_STFTP
+    if (sec.enabled && stftp_reserve(&sec.s, optack.blksize)) {
+        err = EX_OSERR;
+        goto abort;
+    }
+#endif
     tftp_set_socket_buffers(peer.sock, optack.blksize, optack.window, true);
 
     io = tftp_io_reader_start(file, convert, optack.window,
@@ -538,6 +545,9 @@ int tftp_sendfile(int fd, const char *name, const char *mode)
     stopclock();
     if (amount > 0)
         printstats("Sent", amount);
+#ifdef HAVE_STFTP
+    stftp_end(&sec.s);
+#endif
     close_socket();
     return err;
 }
@@ -659,6 +669,12 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
     }
 
     xdelete(req);
+#ifdef HAVE_STFTP
+    if (sec.enabled && stftp_reserve(&sec.s, optack.blksize)) {
+        err = EX_OSERR;
+        goto abort;
+    }
+#endif
     tftp_set_socket_buffers(peer.sock, optack.blksize, optack.window, false);
 
     io = tftp_io_writer_start(file, convert, optack.window, optack.blksize,
@@ -732,6 +748,9 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
     stopclock();
     if (amount > 0)
         printstats("Received", amount);
+#ifdef HAVE_STFTP
+    stftp_end(&sec.s);
+#endif
     close_socket();
     return err;
 }
@@ -751,7 +770,7 @@ makerequest(struct tftphdr **pkt, struct optreq *optreq,
     cp = optionbuf;
 
 #ifdef HAVE_STFTP
-    sec.s.active = false;       /* every transfer has a new handshake */
+    stftp_end(&sec.s);          /* every transfer has a new handshake */
     if (sec.enabled && copt.no_options) {
         errno = EINVAL;         /* --key-file needs options */
         return -1;

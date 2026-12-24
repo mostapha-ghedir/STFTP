@@ -317,7 +317,9 @@ int stftp_client_request(struct stftp_hs *hs, const uint8_t kid[8],
 static void start_session(struct stftp_session *s, const uint8_t tx[32],
                           const uint8_t rx[32])
 {
-    memset(s, 0, sizeof *s);
+    /* Buffers may already be reserved: leave them in place */
+    s->tx_hi = s->rx_hi = 0;
+    s->err_len = 0;
     memcpy(s->ktx, tx, 32);
     memcpy(s->krx, rx, 32);
     s->active = true;
@@ -473,7 +475,8 @@ int stftp_open(struct stftp_session *s, const void *pkt, int len,
     crypto_wipe(&ctx, sizeof ctx);
     if (rv)
         return -1;
-    memcpy(o, in, 4);
+    if (o != in)
+        memcpy(o, in, 4);
     if (seq > s->rx_hi)
         s->rx_hi = seq;
     return plen;
@@ -482,7 +485,6 @@ int stftp_open(struct stftp_session *s, const void *pkt, int len,
 int stftp_send(struct stftp_session *s, int fd, const void *pkt, int len,
                const struct sockaddr *sa, socklen_t salen)
 {
-    static uint8_t wire[STFTP_MAX_WIRE];
     const void *p = pkt;
     int n = len;
 
@@ -498,32 +500,74 @@ int stftp_send(struct stftp_session *s, int fd, const void *pkt, int len,
 
             if (is_error && plen > (int)sizeof s->err - STFTP_TAG)
                 plen = sizeof s->err - STFTP_TAG;
-            n = stftp_seal(s, pkt, plen, wire, sizeof wire);
+            if (!s->tx && stftp_reserve(s, 0))
+                return -1;
+            n = stftp_seal(s, pkt, plen, s->tx, s->cap);
             if (n < 0) {
                 errno = EINVAL;
                 return -1;
             }
-            p = wire;
+            p = s->tx;
             if (is_error)
-                memcpy(s->err, wire, s->err_len = n);
+                memcpy(s->err, s->tx, s->err_len = n);
         }
     }
     return sendto(fd, p, n, 0, sa, salen) == n ? len : -1;
 }
 
-int stftp_deliver(struct stftp_session *s, const void *wire, int len,
-                  void *out, int outsize)
-{
-    static uint8_t plain[STFTP_MAX_WIRE];
-    int n, copy;
+/* Large enough for any ERROR, and for control packets with a tiny blksize */
+#define MIN_BLOCK 600
 
-    if (len < 0 || len > (int)sizeof plain)
+int stftp_reserve(struct stftp_session *s, size_t blksize)
+{
+    size_t cap = (blksize > MIN_BLOCK ? blksize : MIN_BLOCK) + 4 + STFTP_TAG;
+    uint8_t *tx, *rx;
+
+    if (cap <= s->cap)
+        return 0;
+    tx = malloc(cap);
+    rx = malloc(cap);
+    if (!tx || !rx) {
+        free(tx);
+        free(rx);
         return -1;
-    n = stftp_open(s, wire, len, plain, sizeof plain);
+    }
+    if (s->cap) {
+        crypto_wipe(s->tx, s->cap);
+        crypto_wipe(s->rx, s->cap);
+        free(s->tx);
+        free(s->rx);
+    }
+    s->tx = tx;
+    s->rx = rx;
+    s->cap = cap;
+    return 0;
+}
+
+void stftp_end(struct stftp_session *s)
+{
+    if (s->cap) {
+        crypto_wipe(s->tx, s->cap);
+        crypto_wipe(s->rx, s->cap);
+        free(s->tx);
+        free(s->rx);
+    }
+    crypto_wipe(s, sizeof *s);
+}
+
+/* A truncated datagram cannot be authenticated, so it is dropped */
+int stftp_deliver(struct stftp_session *s, int len, void *out, int outsize)
+{
+    int n;
+
+    if (len < 0 || (size_t)len > s->cap)
+        return -1;
+    n = stftp_open(s, s->rx, len, s->rx, s->cap);
     if (n < 0)
         return -1;
-    copy = n < outsize ? n : outsize;
-    memcpy(out, plain, copy);
+    if (n < outsize)
+        outsize = n;
+    memcpy(out, s->rx, outsize);
     /* Report oversized DATA as such; never overstate control packets */
-    return (plain[1] == OP_DATA && !plain[0]) ? n : copy;
+    return (s->rx[1] == OP_DATA && !s->rx[0]) ? n : outsize;
 }

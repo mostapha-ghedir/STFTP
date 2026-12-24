@@ -1,21 +1,9 @@
 #include "config.h"
-#include <stdlib.h>
 #include <time.h>
 #include <sys/mman.h>
 #include "stftpd.h"
 
 static int64_t *slots;
-static int64_t *held;           /* this worker's slot and its value */
-static int64_t held_value;
-
-/* Free the slot, unless it expired and another worker took it */
-static void release_held(void)
-{
-    if (held)
-        (void)__atomic_compare_exchange_n(held, &held_value, 0, 0,
-                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    held = NULL;
-}
 
 int stftpd_slots_init(size_t nkeys)
 {
@@ -41,18 +29,14 @@ int64_t *stftpd_slot_claim(size_t key)
 
         if (old <= ts.tv_sec &&
             __atomic_compare_exchange_n(s, &old, ts.tv_sec + STFTPD_HALF_OPEN,
-                                        0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-            held = s;
-            held_value = ts.tv_sec + STFTPD_HALF_OPEN;
-            atexit(release_held);   /* errors and timeouts exit early */
+                                        0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
             return s;
-        }
     }
     return NULL;
 }
 
 void stftpd_slot_release(int64_t *s)
 {
-    if (s && s == held)
-        release_held();
+    if (s)
+        __atomic_store_n(s, 0, __ATOMIC_SEQ_CST);
 }

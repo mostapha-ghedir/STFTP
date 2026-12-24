@@ -34,6 +34,8 @@ struct stftp_session {
     uint8_t ktx[32], krx[32];
     uint64_t tx_hi, rx_hi;      /* highest sequence numbers seen */
     bool active;
+    uint8_t *tx, *rx;           /* per-transfer buffers, see stftp_reserve() */
+    size_t cap;
     int err_len;                /* the single ERROR packet, if sent */
     uint8_t err[600];
 };
@@ -68,9 +70,15 @@ int stftp_open(struct stftp_session *, const void *, int, void *, int);
 /* sendto() that seals if the session is active; returns len or -1 */
 int stftp_send(struct stftp_session *, int fd, const void *, int len,
                const struct sockaddr *, socklen_t);
-/* Open a received datagram into out; returns its length, or -1 to drop it */
-int stftp_deliver(struct stftp_session *, const void *wire, int len,
-                  void *out, int outsize);
+/* Allocate the buffers for a transfer with this blksize; 0 on success */
+int stftp_reserve(struct stftp_session *, size_t blksize);
+/* Wipe and free the buffers and keys */
+void stftp_end(struct stftp_session *);
+/*
+ * Open the datagram of len bytes received into s->rx, in place, and copy it
+ * to out; returns its length, or -1 to drop it.
+ */
+int stftp_deliver(struct stftp_session *, int len, void *out, int outsize);
 void stftp_wipe(void *, size_t);
 
 #endif

@@ -324,14 +324,15 @@ static int peer_recv(void *packet, int length, uintmax_t *timeout_us_p)
 {
 #ifdef HAVE_STFTP
     if (sec.active) {
-        static uint8_t wire[STFTP_MAX_WIRE];
         int n;
 
+        if (!sec.rx && stftp_reserve(&sec, 0))
+            return -1;
         do {
-            n = recv_time(peer, wire, sizeof wire, MSG_TRUNC, timeout_us_p);
+            n = recv_time(peer, sec.rx, sec.cap, MSG_TRUNC, timeout_us_p);
             if (n < 0)
                 return n;
-            n = stftp_deliver(&sec, wire, n, packet, length);
+            n = stftp_deliver(&sec, n, packet, length);
         } while (n < 0);        /* drop unauthenticated packets */
         return n;
     }
@@ -1605,6 +1606,8 @@ noreturn static void tftp(struct tftphdr *tp, int size)
         struct tftphdr *plain = oack;
 
         rollover_val = 0;
+        if (stftp_reserve(&sec, segsize))
+            exit(EX_OSERR);
         oack = sec_oack(plain ? (const uint8_t *)plain + 2 : (const uint8_t *)"",
                         oacklen ? oacklen - 2 : 0, &oacklen);
         xfree(plain);
@@ -2686,6 +2689,11 @@ static void nak(int error, const char *msg)
 static uintmax_t sec_saved_maxtimeout;
 static char *sec_path;          /* confined path of this request */
 
+static void sec_cleanup(void)
+{
+    stftp_end(&sec);
+}
+
 /* Check form, key and tag; claim a half-open slot. Silent on failure. */
 static void sec_accept(const struct tftphdr *tp, int size,
                        uint8_t *p1, size_t *p1len)
@@ -2720,6 +2728,7 @@ static void sec_accept(const struct tftphdr *tp, int size,
     if (!sec_slot)
         exit(0);
 
+    atexit(sec_cleanup);
     sec_dev = *k;
     sec_dev.dir = xstrdup(k->dir);
     stftp_free_keys(&sec_keys); /* keep only this device's data */

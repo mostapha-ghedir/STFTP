@@ -19,6 +19,15 @@ EXPERIMENTAL: not audited, not formally verified.
 IPv6, inetd/systemd, -u/jail combinations, concurrent load, session limits
 under flood, replay, fuzzing, memory sanitizers on tftp/tftpd, non-Linux.
 
+## Targets (measured)
+- Session buffers are allocated per transfer: two of max(blksize,600)+20 bytes.
+  bss is about 2.3 KB (was 199 KB). Oversized datagrams are dropped.
+- Crypto, handshake and record layer on Cortex-M4, -Os: about 15.6 KB of
+  text in a minimal link. Full integration was NOT measured on Cortex-M.
+- x86-64 added text is about 32-38 KB.
+- On loopback (CPU bound) secure GET is about 2-3 times slower than plain.
+  The <10% target is not met without network delay.
+
 ## Decisions where the spec is silent or differs (please confirm)
 - With --key-file the server rejects all plain requests.
 - A permission or file error after authentication is sent as an encrypted
