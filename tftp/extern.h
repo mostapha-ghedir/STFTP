@@ -25,6 +25,10 @@ struct server_info {
 extern struct server_info serv;
 extern sigjmp_buf toplevel;
 
+#ifdef HAVE_STFTP
+int tftp_set_key_file(const char *);
+#endif
+
 int tftp_recvfile(int, const char *, const char *);
 int tftp_sendfile(int, const char *, const char *);
 

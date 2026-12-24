@@ -238,6 +238,12 @@ PA_ARG_DISABLED([remap],
    [AC_DEFINE([WITH_REGEX], 1,
 	     [Define if we are compiling with regex filename remapping.])])])])
 
+PA_ARG_DISABLED([stftp],
+ [disable S-TFTP security extension], [],
+ [AC_DEFINE([HAVE_STFTP], 1, [Define if S-TFTP support is enabled])])
+STFTP=yes
+AS_IF([test x"$enable_stftp" = xno], [STFTP=no])
+AC_SUBST(STFTP)
 AC_CHECK_HEADERS_ONCE([sys/capability.h])
 AS_IF([test x"$ac_cv_header_sys_capability_h" = xyes],
 [AC_SEARCH_LIBS(cap_set_proc, [cap])

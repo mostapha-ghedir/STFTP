@@ -1,0 +1,76 @@
+#ifndef STFTP_H
+#define STFTP_H
+
+/* S-TFTP, see docs/S-TFTP.md */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include "stftp-noise.h"
+
+#define STFTP_TAG       16
+#define STFTP_MAX_WINDOW 64
+#define STFTP_MAX_P1    315
+#define STFTP_MAX_P2    400
+#define STFTP_MAX_VALUE 640     /* base64url text including NUL */
+#define STFTP_MAX_WIRE  (65464 + 4 + STFTP_TAG)
+
+struct stftp_key {
+    uint8_t kid[8];
+    uint8_t psk[32];
+    bool rd, wr;
+    char *dir;
+    uintmax_t max_size;
+};
+
+struct stftp_keytab {
+    struct stftp_key *keys;     /* sorted by kid */
+    size_t count;
+};
+
+struct stftp_session {
+    uint8_t ktx[32], krx[32];
+    uint64_t tx_hi, rx_hi;      /* highest sequence numbers seen */
+    bool active;
+    int err_len;                /* the single ERROR packet, if sent */
+    uint8_t err[600];
+};
+
+int stftp_random(void *, size_t);
+int stftp_load_keys(const char *path, struct stftp_keytab *);
+void stftp_free_keys(struct stftp_keytab *);
+int stftp_load_client_key(const char *path, uint8_t kid[8], uint8_t psk[32]);
+const struct stftp_key *stftp_find_key(const struct stftp_keytab *,
+                                       const uint8_t kid[8]);
+
+size_t stftp_b64_encode(const uint8_t *, size_t, char *);
+int stftp_b64_decode(const char *, uint8_t *, size_t max, size_t *len);
+
+/* Client: build the request option value, then process the OACK value */
+int stftp_client_request(struct stftp_hs *, const uint8_t kid[8],
+                         const uint8_t psk[32], uint16_t opcode,
+                         const uint8_t *p1, size_t p1len, char *value);
+int stftp_client_finish(const struct stftp_hs *, const char *value,
+                        uint8_t *p2, size_t *p2len, struct stftp_session *);
+/* Server: authenticate a request, then answer it */
+const struct stftp_key *
+stftp_server_request(struct stftp_hs *, const struct stftp_keytab *,
+                     uint16_t opcode, const char *value,
+                     uint8_t *p1, size_t *p1len);
+int stftp_server_reply(struct stftp_hs *, const uint8_t *p2, size_t p2len,
+                       char *value, struct stftp_session *);
+
+/* Record layer. Packets are in wire form (network byte order). */
+int stftp_seal(struct stftp_session *, const void *, int, void *, int);
+int stftp_open(struct stftp_session *, const void *, int, void *, int);
+/* sendto() that seals if the session is active; returns len or -1 */
+int stftp_send(struct stftp_session *, int fd, const void *, int len,
+               const struct sockaddr *, socklen_t);
+/* Open a received datagram into out; returns its length, or -1 to drop it */
+int stftp_deliver(struct stftp_session *, const void *wire, int len,
+                  void *out, int outsize);
+void stftp_wipe(void *, size_t);
+
+#endif

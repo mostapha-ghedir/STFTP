@@ -1,0 +1,89 @@
+# S-TFTP Specification (v0.4)
+
+## Goal
+Optional security extension to TFTP: mutual authentication, confidentiality,
+integrity. Keeps UDP, port 69, same packet model, tiny code, low resource use
+on weak devices. Not a new protocol, not TLS over TFTP.
+
+## Keys
+- Each device has a random 32-byte PSK and an 8-byte kid.
+- Server holds a copy. One PSK per device-server pair; device is always client.
+- No passwords.
+
+## Handshake
+Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s, client is initiator for RRQ and WRQ.
+
+Prologue = "S-TFTP/1" || opcode(2 bytes, as on the wire) || ver || kid
+
+## Request
+Empty filename, mode "octet", one option "stftp". Value is unpadded base64url
+of: ver=0x01 || kid(8) || e_c(32) || Enc(P1)
+
+P1 = filename 0 mode 0 (name 0 value 0)*   max 315 bytes
+All real options are inside P1. Enc is Noise EncryptAndHash (includes 16-byte tag).
+
+## OACK
+OACK "stftp" value: e_s(32) || Enc(P2)
+
+P2 = (name 0 value 0)*
+All real options are inside P2.
+
+## Records
+DATA/ACK = opcode | block | ciphertext | tag(16)
+ERROR = opcode | code | ciphertext | tag(16)
+AAD = first 4 bytes. One key per direction from the Noise split.
+
+n = (opcode << 56) \| seq ; nonce = 4 zero bytes \| n little-endian
+seq = 64-bit block number, low 16 bits on the wire, seq < 2^56.
+ACK plaintext is empty. ERROR uses seq 0; at most one distinct ERROR per session.
+blksize counts plaintext; the tag is extra.
+
+Receiver takes the only seq in [e-32768, e+32767] matching the low bits.
+windowsize <= 32767, implementation limit 64.
+Block number wraps to 0; other rollover values are rejected.
+
+## Rules
+- Retransmit stored packets or identical buffered plaintext. Never
+  re-read a file to rebuild a sent packet.
+- Never encrypt in place in the retransmission buffer; encrypt on-the-fly
+  from the plaintext buffer.
+- A packet failing authentication is dropped silently.
+- Client takes the server port only from a valid OACK, ignores
+  unauthenticated replies, never falls back to plain TFTP.
+- Server order: size/format, kid lookup, P1 tag, permissions, X25519.
+- No file data sent, and no file created, truncated or changed, before
+  a valid tagged packet from the client.
+- A duplicate request (same e_c, address, port) MAY create a new session
+  with fresh keys; the client locks to the first valid OACK.
+  Keep the per-kid limit: half-open sessions expire after 15 s, max 4 per kid.
+- After the last block keep state for two timeouts, then erase keys.
+  Erase ephemeral secrets once session keys exist.
+- Per-device read/write rights, directory, maximum size.
+- Write to a temporary file, replace the target only on success.
+- Constant-time tag comparison, erase secrets, validate every length.
+- Never fall back to plain TFTP when security is required.
+- Never log keys.
+
+## Lightness
+- Per packet: O(payload) time, O(1) extra state, no heap allocation,
+  no unnecessary copies.
+- Buffers: at most O(windowsize * blksize).
+- Key lookup: sorted table and binary search, O(log N).
+- At most one new small dependency set; justify its size.
+- Targets: <20 KB added flash, <2 KB RAM per session without block buffers,
+  <10% throughput loss.
+- Never implement cryptographic primitives yourself.
+
+## MTU adjustment
+For S-TFTP sessions, MTU-based blksize must subtract an additional 16 bytes
+(for the 16-byte auth tag). blksize counts plaintext; tag is extra.
+
+## Remap
+Filename remap rules apply to the filename from P1 (decrypted), not from the
+cleartext request (which is empty for S-TFTP).
+
+## Code
+- New logic in common/stftp.c and stftp.h; minimal hooks elsewhere.
+- Plain TFTP behavior must not change when S-TFTP is off.
+- Small commits. Add tests with every feature.
+- Never claim something works without showing the command output.

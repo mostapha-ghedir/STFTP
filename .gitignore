@@ -27,3 +27,9 @@
 *.bak
 *.pcap
 *.pcap.gz
+
+# S-TFTP key files
+*.key
+*.keys
+server.keys
+client.key

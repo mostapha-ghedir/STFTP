@@ -140,6 +140,23 @@ static char *normalize_path(char *name);
 
 static FILE *file;
 
+#ifdef HAVE_STFTP
+#include "common/stftp.h"
+#include "stftpd.h"
+
+static struct stftp_keytab sec_keys;
+static bool sec_required;       /* --key-file given: no plain TFTP */
+static bool sec_pending;        /* request verified, OACK not yet built */
+static struct stftp_session sec;
+static struct stftp_hs sec_hs;
+static struct stftp_key sec_dev; /* the authenticated device */
+static int64_t *sec_slot;
+
+static void sec_nak_pending(struct tftphdr *, int);
+static void sec_proven(void);
+static struct tftphdr *sec_oack(const uint8_t *, size_t, size_t *);
+#endif
+
 noreturn static void run_worker(struct tftphdr *tp, int n);
 noreturn static void tftp(struct tftphdr *tp, int n);
 
@@ -293,16 +310,45 @@ struct daemon_xfer_context {
     uintmax_t timeout;
 };
 
+/* Send and receive on the transfer socket, sealing once a session exists */
+static int peer_send(const void *packet, int length)
+{
+#ifdef HAVE_STFTP
+    return stftp_send(&sec, peer, packet, length, NULL, 0);
+#else
+    return send(peer, packet, length, 0);
+#endif
+}
+
+static int peer_recv(void *packet, int length, uintmax_t *timeout_us_p)
+{
+#ifdef HAVE_STFTP
+    if (sec.active) {
+        static uint8_t wire[STFTP_MAX_WIRE];
+        int n;
+
+        do {
+            n = recv_time(peer, wire, sizeof wire, MSG_TRUNC, timeout_us_p);
+            if (n < 0)
+                return n;
+            n = stftp_deliver(&sec, wire, n, packet, length);
+        } while (n < 0);        /* drop unauthenticated packets */
+        return n;
+    }
+#endif
+    return recv_time(peer, packet, length, MSG_TRUNC, timeout_us_p);
+}
+
 static int daemon_xfer_send(void *vctx, const void *packet, int length)
 {
     (void)vctx;
-    return send(peer, packet, length, 0) == length ? 0 : -1;
+    return peer_send(packet, length) == length ? 0 : -1;
 }
 
 static int daemon_xfer_recv(void *vctx, void *packet, int length)
 {
     struct daemon_xfer_context *ctx = vctx;
-    return recv_time(peer, packet, length, MSG_TRUNC, &ctx->timeout);
+    return peer_recv(packet, length, &ctx->timeout);
 }
 
 static void daemon_xfer_received(void *vctx, const struct tftphdr *packet,
@@ -337,17 +383,25 @@ static void daemon_xfer_wait_begin(void *vctx)
 
 static void daemon_xfer_dally(uint16_t last_acked)
 {
-    int n;
+    int n, rounds = 1;
     struct tftphdr hdr;
 
-    timeout_quit = true;
-    n = recv_time(peer, &hdr, 4, MSG_TRUNC, &timeout);
-    timeout_quit = false;
+#ifdef HAVE_STFTP
+    if (sec.active)
+        rounds = 2;             /* keep the keys for two timeouts */
+#endif
+    while (rounds--) {
+        uintmax_t wait = timeout;
 
-    if (n >= 4 && hdr.th_opcode == htons(DATA) &&
-        hdr.th_block  == htons(last_acked)) {
-        hdr.th_opcode = htons(ACK);
-        (void)send(peer, &hdr, 4, 0);
+        timeout_quit = true;    /* timing out here ends the process */
+        n = peer_recv(&hdr, 4, &wait);
+        timeout_quit = false;
+
+        if (n >= 4 && hdr.th_opcode == htons(DATA) &&
+            hdr.th_block  == htons(last_acked)) {
+            hdr.th_opcode = htons(ACK);
+            (void)peer_send(&hdr, 4);
+        }
     }
 }
 
@@ -480,10 +534,14 @@ enum long_only_options {
     OPT_READONLY,
     OPT_MAX_UPLOAD,
     OPT_LOG,
-    OPT_LOGFORMAT
+    OPT_LOGFORMAT,
+    OPT_KEY_FILE
 };
 
 static const struct option long_options[] = {
+#ifdef HAVE_STFTP
+    { "key-file",    1, NULL, OPT_KEY_FILE },
+#endif
     { "ipv4",        0, NULL, '4' },
     { "ipv6",        0, NULL, '6' },
     { "create",      0, NULL, 'c' },
@@ -781,6 +839,19 @@ int main(int argc, char **argv)
         case OPT_LOGFORMAT:
             parse_logformat(optarg);
             break;
+#ifdef HAVE_STFTP
+        case OPT_KEY_FILE:
+            /* Loaded here: before any chdir, chroot or privilege drop */
+            stftp_free_keys(&sec_keys);
+            if (stftp_load_keys(optarg, &sec_keys) ||
+                stftpd_slots_init(sec_keys.count)) {
+                tftpd_log(LOG_ERR, "cannot load key file %s: %s",
+                          optarg, strerror(errno));
+                exit(EX_NOINPUT);
+            }
+            sec_required = true;
+            break;
+#endif
         case OPT_LOGFILE:
             if (!*optarg) {
                 tftpd_log(LOG_ERR, "Missing log file name");
@@ -1332,6 +1403,18 @@ static void tftp_sendfile(const struct formats *, struct tftphdr *, int,
 static void tftp_recvfile(const struct formats *, struct tftphdr *, int,
                           const char *, uintmax_t);
 
+#ifdef HAVE_STFTP
+static void sec_accept(const struct tftphdr *, int, uint8_t *, size_t *);
+static void sec_proven(void);
+static char *sec_confine(const char *);
+static int sec_check_upload(const char *, int, const struct formats *,
+                            const char **);
+static void sec_recvfile(const struct formats *, struct tftphdr *, int,
+                         const char *, uintmax_t);
+static int test_validate_fail(const char *, int, const struct formats *,
+                              const char **);
+#endif
+
 static const struct formats formats[] = {
     { "netascii", rewrite_access, validate_access,
       tftp_sendfile, tftp_recvfile, true},
@@ -1358,6 +1441,14 @@ noreturn static void tftp(struct tftphdr *tp, int size)
     struct tftphdr *oack;
     size_t oacklen;
 
+#ifdef HAVE_STFTP
+    static uint8_t p1[STFTP_MAX_P1 + 1];
+    size_t p1len = 0;
+
+    if (sec_required) {
+        sec_accept(tp, size, p1, &p1len);   /* exits if not authentic */
+    } else
+#endif
     if (dopt.readonly && !is_read) {
         nak(EACCESS, "server is readonly");
         exit(0);
@@ -1367,6 +1458,14 @@ noreturn static void tftp(struct tftphdr *tp, int size)
     argn = 0;
 
     end = (char *)tp + size;
+
+#ifdef HAVE_STFTP
+    if (sec_required) {
+        /* The real request is the authenticated payload */
+        origfilename = cp = (char *)p1;
+        end = cp + p1len;
+    }
+#endif
 
     while (cp < end && *cp) {
         do {
@@ -1404,6 +1503,19 @@ noreturn static void tftp(struct tftphdr *tp, int size)
         exit(0);
     }
 
+#ifdef HAVE_STFTP
+    if (sec_required) {
+        if (dopt.readonly && !is_read) {
+            nak(EACCESS, "server is readonly");
+            exit(0);
+        }
+        if (is_read ? !sec_dev.rd : !sec_dev.wr) {
+            nak(EACCESS, "not permitted for this device");
+            exit(0);
+        }
+    }
+#endif
+
     if (!is_read) {
         /*
          * If the client sent us tsize, verify up front that the upload is not
@@ -1412,6 +1524,10 @@ noreturn static void tftp(struct tftphdr *tp, int size)
         const struct daemon_protocol_option *tsize_opt;
 
         upload_limit = dopt.max_upload;
+#ifdef HAVE_STFTP
+        if (sec_required && upload_limit > sec_dev.max_size)
+            upload_limit = sec_dev.max_size;
+#endif
         tsize_opt = opt_requested(PO_TSIZE);
         if (tsize_opt) {
             if (tsize_opt->uint > upload_limit) {
@@ -1425,6 +1541,15 @@ noreturn static void tftp(struct tftphdr *tp, int size)
 
     file = NULL;
     request_filename = xstrdup(origfilename);
+#ifdef HAVE_STFTP
+    /* Remap rules may not open files outside the device directory */
+    struct formats sec_format = *pf;
+
+    if (sec_required) {
+        sec_format.f_validate = test_validate_fail;
+        pf = &sec_format;
+    }
+#endif
     if (!(filename = (*pf->f_rewrite)
           (pf, origfilename, tp_opcode, from.sa.sa_family, &errmsgptr))) {
         nak(EACCESS, errmsgptr);        /* File denied by mapping rule */
@@ -1444,6 +1569,18 @@ noreturn static void tftp(struct tftphdr *tp, int size)
      * If "file" is already set, then a file was already validated
      * and opened during remap processing.
      */
+#ifdef HAVE_STFTP
+    if (sec_required) {
+        sec_format.f_validate = validate_access;
+        filename = sec_confine(filename);
+        if (!filename) {
+            nak(EACCESS, "invalid pathname");
+            exit(0);
+        }
+        if (!is_read)
+            sec_format.f_validate = sec_check_upload;
+    }
+#endif
     if (!file) {
         ecode = (*pf->f_validate)(filename, tp_opcode, pf, &errmsgptr);
         if (ecode == ENOTFOUND)
@@ -1455,7 +1592,26 @@ noreturn static void tftp(struct tftphdr *tp, int size)
         }
     }
 
+#ifdef HAVE_STFTP
+    if (sec_required && xopt.max_windowsize > STFTP_MAX_WINDOW)
+        xopt.max_windowsize = STFTP_MAX_WINDOW;
+#endif
+
     oacklen = negotiate_options(&oack);
+
+#ifdef HAVE_STFTP
+    if (sec_required) {
+        /* P2 is the body of the plain OACK */
+        struct tftphdr *plain = oack;
+
+        rollover_val = 0;
+        oack = sec_oack(plain ? (const uint8_t *)plain + 2 : (const uint8_t *)"",
+                        oacklen ? oacklen - 2 : 0, &oacklen);
+        xfree(plain);
+        if (!oack)
+            exit(0);
+    }
+#endif
 
     /* There are no more uses of the request packet after this point */
     xfree(tp);
@@ -1467,6 +1623,12 @@ noreturn static void tftp(struct tftphdr *tp, int size)
         (*pf->f_send) (pf, oack, oacklen, request_filename);
         break;
     case WRQ:
+#ifdef HAVE_STFTP
+        if (sec_required) {
+            sec_recvfile(pf, oack, oacklen, request_filename, upload_limit);
+            break;
+        }
+#endif
         (*pf->f_recv) (pf, oack, oacklen, request_filename, upload_limit);
         break;
     default:
@@ -1571,6 +1733,11 @@ static void negotiate_blksize(void)
     unsigned int max_blksize;
 
     max_blksize = tftp_max_blksize(peer, &from);
+#ifdef HAVE_STFTP
+    if (sec_required && xopt.blksize <= 0 &&
+        max_blksize >= SEGSIZE + STFTP_TAG)
+        max_blksize -= STFTP_TAG;
+#endif
 
     if (blk2) {
         if (blk2->uint < MIN_SEGSIZE) {
@@ -2227,7 +2394,7 @@ static void tftp_sendfile(const struct formats *pf, struct tftphdr *oap,
             goto out;
         }
         for (;;) {
-            n = recv_time(peer, &ack, sizeof ack, 0, &r_timeout);
+            n = peer_recv(&ack, sizeof ack, &r_timeout);
             if (n < 0) {
                 tftpd_log(LOG_WARNING, "tftpd: read: %s", strerror(errno));
                 goto out;
@@ -2253,6 +2420,10 @@ static void tftp_sendfile(const struct formats *pf, struct tftphdr *oap,
     }
 
     xfree(oap);
+#ifdef HAVE_STFTP
+    if (sec.active)
+        sec_proven();
+#endif
 
     io = tftp_io_reader_start(file, pf->f_convert, windowsize,
                               io_ring_slots(), segsize, io_is_threaded());
@@ -2495,9 +2666,335 @@ static void nak(int error, const char *msg)
                   from_str, error, tp->th_msg);
     }
 
-    if (send(peer, tp, length, 0) != length)
+#ifdef HAVE_STFTP
+    if (sec_pending) {
+        sec_nak_pending(tp, length);
+        xfree(tp);
+        return;
+    }
+#endif
+    if (peer_send(tp, length) != length)
         tftpd_log(LOG_WARNING, "%s: sending ERROR failed: %s",
                   from_str, strerror(errno));
 
     xfree(tp);
 }
+
+#ifdef HAVE_STFTP
+/* --- S-TFTP server side --- */
+
+static uintmax_t sec_saved_maxtimeout;
+static char *sec_path;          /* confined path of this request */
+
+/* Check form, key and tag; claim a half-open slot. Silent on failure. */
+static void sec_accept(const struct tftphdr *tp, int size,
+                       uint8_t *p1, size_t *p1len)
+{
+    const char *cp = (const char *)&tp->th_stuff;
+    const char *end = (const char *)tp + size;
+    const char *f[4];
+    const struct stftp_key *k;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        const char *nul = cp < end ? memchr(cp, '\0', end - cp) : NULL;
+
+        if (!nul)
+            break;
+        f[i] = cp;
+        cp = nul + 1;
+    }
+    if (i != 4 || cp != end || *f[0] || !ascii_strcaseeq(f[1], "octet") ||
+        strcmp(f[2], "stftp")) {
+        nak(EACCESS, "secure TFTP required");
+        exit(0);
+    }
+
+    k = stftp_server_request(&sec_hs, &sec_keys, ntohs(tp->th_opcode), f[3],
+                             p1, p1len);
+    if (!k || !*p1len || p1[*p1len - 1]) {
+        tftpd_log(LOG_WARNING, "%s: request authentication failed", from_str);
+        exit(0);
+    }
+    sec_slot = stftpd_slot_claim(k - sec_keys.keys);
+    if (!sec_slot)
+        exit(0);
+
+    sec_dev = *k;
+    sec_dev.dir = xstrdup(k->dir);
+    stftp_free_keys(&sec_keys); /* keep only this device's data */
+    sec_pending = true;
+}
+
+/* Complete the handshake; returns the OACK packet carrying msg2 */
+static struct tftphdr *sec_oack(const uint8_t *p2, size_t p2len,
+                                size_t *oacklen)
+{
+    char value[STFTP_MAX_VALUE];
+    struct tftphdr *tp;
+    char *p;
+
+    if (stftp_server_reply(&sec_hs, p2, p2len, value, &sec))
+        return NULL;
+    sec_pending = false;
+    stftp_wipe(sec_dev.psk, sizeof sec_dev.psk);
+
+    tp = xmalloc(2 + sizeof "stftp" + strlen(value) + 1);
+    tp->th_opcode = htons(OACK);
+    p = mempcpy(tp->th_stuff, "stftp", sizeof "stftp");
+    p = mempcpy(p, value, strlen(value) + 1);
+    *oacklen = p - (char *)tp;
+
+    /* The client has 15 s to prove it holds the key */
+    sec_saved_maxtimeout = maxtimeout;
+    maxtimeout = (uintmax_t)STFTPD_HALF_OPEN * USEC_PER_SEC;
+    return tp;
+}
+
+static void sec_proven(void)
+{
+    stftpd_slot_release(sec_slot);
+    sec_slot = NULL;
+    maxtimeout = sec_saved_maxtimeout;
+    timeout = rexmtval;
+}
+
+/* An error before the OACK: answer the handshake, then send it sealed */
+static void sec_nak_pending(struct tftphdr *err, int length)
+{
+    struct tftphdr *oack;
+    struct tftphdr reply;
+    size_t oacklen;
+    uintmax_t wait;
+
+    oack = sec_oack((const uint8_t *)"", 0, &oacklen);
+    if (!oack || send(peer, oack, oacklen, 0) != (ssize_t)oacklen ||
+        peer_send(err, length) != length)
+        exit(0);
+
+    /* Repeat it once if the client has not seen it */
+    wait = rexmtval;
+    timeout_quit = true;
+    if (peer_recv(&reply, sizeof reply, &wait) > 0)
+        (void)peer_send(err, length);
+    exit(0);
+}
+
+/* Place the requested name inside the device directory */
+static char *sec_confine(const char *name)
+{
+    const char *p, *dir = sec_dev.dir;
+    size_t n;
+
+    while (*name == '/')
+        name++;
+    if (!*name)
+        return NULL;
+    for (p = name; *p; p += n + (p[n] == '/')) {
+        n = strcspn(p, "/");
+        if ((n == 2 && !memcmp(p, "..", 2)) || (!p[n] && !n))
+            return NULL;
+    }
+    if (name[strlen(name) - 1] == '/')
+        return NULL;
+    xasprintf(&sec_path, "%s%s%s", dir,
+              dir[strlen(dir) - 1] == '/' ? "" : "/", name);
+    return sec_path;
+}
+
+/*
+ * Uploads: nothing may be created or changed before the client is proven,
+ * so only check here. The data goes to a temporary file, renamed on success.
+ */
+static int up_dir = -1;
+static const char *up_name;
+static char up_tmp[64];
+static mode_t up_mode;
+static bool up_exists, up_created;
+
+static int sec_open_dir(const char *path)
+{
+#if WITH_JAIL
+    struct open_how how;
+
+    memset(&how, 0, sizeof how);
+    how.flags = O_DIRECTORY | O_PATH;
+    if (jail_root != AT_FDCWD)
+        how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+    return openat2(jail_root, path, &how, sizeof how);
+#else
+    return open(path, O_RDONLY | O_DIRECTORY);
+#endif
+}
+
+static int sec_check_upload(const char *filename, int mode,
+                            const struct formats *pf, const char **errmsg)
+{
+    struct stat st;
+    char *dirpart, *slash;
+    const char *const **dirp;
+
+    (void)mode;
+    (void)pf;
+    *errmsg = NULL;
+    tsize.mode = TSIZE_WRITE;
+
+    if (dopt.validate) {
+        const char **list = parse_path(filename, true);
+
+        if (!list) {
+            *errmsg = "Invalid pathname specified";
+            return EACCESS;
+        }
+        for (dirp = dopt.dirs; *dirp; dirp++)
+            if (compare_paths(list, *dirp) & 2)
+                break;
+        if (!*dirp) {
+            *errmsg = "Forbidden directory";
+            return EACCESS;
+        }
+        filename = build_path(dopt.path_prefix, list);
+        free(list);
+    }
+
+    dirpart = xstrdup(filename);
+    slash = strrchr(dirpart, '/');
+    if (!slash) {
+        *errmsg = "Invalid pathname specified";
+        return EACCESS;
+    }
+    up_name = xstrdup(slash + 1);
+    slash[slash == dirpart] = '\0';
+    up_dir = sec_open_dir(dirpart);
+    xfree(dirpart);
+    if (up_dir < 0)
+        return -errno;
+
+    if (!fstatat(up_dir, up_name, &st, AT_SYMLINK_NOFOLLOW)) {
+        if (!S_ISREG(st.st_mode) ||
+            (!dopt.unixperms && !(st.st_mode & S_IWOTH))) {
+            *errmsg = "File must have global write permissions";
+            return EACCESS;
+        }
+        up_exists = true;
+        up_mode = st.st_mode & 0777;
+    } else if (errno != ENOENT || !dopt.cancreate) {
+        return -errno;
+    }
+    return 0;
+}
+
+static void sec_discard(void)
+{
+    if (up_created)
+        (void)unlinkat(up_dir, up_tmp, 0);
+    up_created = false;
+}
+
+static bool sec_create_temp(bool convert)
+{
+    uint8_t r[8];
+    int fd;
+
+    if (stftp_random(r, sizeof r))
+        return false;
+    snprintf(up_tmp, sizeof up_tmp,
+             ".stftp-%02x%02x%02x%02x%02x%02x%02x%02x.tmp",
+             r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+    fd = openat(up_dir, up_tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0)
+        return false;
+    up_created = true;
+    atexit(sec_discard);        /* also covers timeouts */
+    if (up_exists && fchmod(fd, up_mode))
+        tftpd_log(LOG_WARNING, "%s: fchmod: %s", from_str, strerror(errno));
+    file = fdopen(fd, convert ? "wt" : "wb");
+    return file != NULL;
+}
+
+/* Rename before the final ACK, so that the ACK means the file is in place */
+static int sec_write_finish(void *io)
+{
+    if (tftp_io_xfer_ops.write_finish(io) < 0 || fflush(file) ||
+        fsync(fileno(file)) || renameat(up_dir, up_tmp, up_dir, up_name))
+        return -1;
+    up_created = false;
+    return 0;
+}
+
+static void sec_recvfile(const struct formats *pf, struct tftphdr *oack,
+                         int oacklen, const char *filename,
+                         uintmax_t max_upload)
+{
+    struct daemon_xfer_context context;
+    struct tftp_xfer_io_ops io_ops = tftp_io_xfer_ops;
+    struct tftp_xfer xfer;
+    struct tftp_xfer_result result;
+    struct tftphdr *first = xmalloc(segsize + 4);
+    struct tftphdr *datapkt = xmalloc(segsize + 4);
+    struct tftphdr *none = NULL;
+    struct tftp_io *io;
+    uintmax_t wait;
+    int n;
+
+    /* OACK until an authentic DATA 1 arrives */
+    timeout = rexmtval;
+    (void)sigsetjmp(timeoutbuf, 1);
+    if (send(peer, oack, oacklen, 0) != oacklen)
+        return;
+    wait = timeout;
+    for (;;) {
+        n = peer_recv(first, segsize + 4, &wait);
+        if (n < 0 || (n >= 4 && first->th_opcode == htons(ERROR)))
+            return;
+        if (n >= 4 && first->th_opcode == htons(DATA) &&
+            first->th_block == htons(1))
+            break;
+    }
+    xfree(oack);
+    sec_proven();
+
+    if (!sec_create_temp(pf->f_convert)) {
+        nak(-errno, NULL);
+        return;
+    }
+    io = tftp_io_writer_start(file, pf->f_convert, io_ring_slots(), segsize,
+                              io_is_threaded());
+    if (!io) {
+        nak(-errno, NULL);
+        return;
+    }
+    io_ops.write_finish = sec_write_finish;
+
+    xzero(xfer);
+    xfer.blocksize = segsize;
+    xfer.windowsize = windowsize;
+    xfer.max_bytes = max_upload;
+    xfer.context = &context;
+    xfer.ops = &daemon_xfer_ops;
+    xfer.io_context = io;
+    xfer.io_ops = &io_ops;
+    tftp_xfer_recv(&xfer, datapkt, segsize + 4, &none, 0, &first, n, &result);
+
+    switch (result.status) {
+    case TFTP_XFER_BAD_DATA:
+        nak(EBADOP, "data packet too large");
+        break;
+    case TFTP_XFER_SIZE_EXCEEDED:
+        nak(EACCESS, "upload exceeds maximum size");
+        break;
+    case TFTP_XFER_WRITE_ERROR:
+        nak(-result.error, NULL);
+        break;
+    default:
+        break;
+    }
+    tftp_io_stop(io);
+    (void)fclose(file);
+    file = NULL;
+    if (result.status == TFTP_XFER_OK) {
+        tftpd_log(LOG_NOTICE, "%s: write completed: %s", from_str, filename);
+        daemon_xfer_dally(result.last_block);
+    }
+}
+#endif /* HAVE_STFTP */
