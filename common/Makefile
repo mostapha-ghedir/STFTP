@@ -14,6 +14,11 @@ OBJS = tftpsubs.$(O) tftp-xfer.$(O) tftp-io.$(O) signal.$(O) \
 	clock.$(O) address.$(O) random.$(O) error.$(O) parsenum.$(O)
 LIB  = libcommon.a
 
+ifeq ($(STFTP),yes)
+OBJS += stftp.$(O) stftp-noise.$(O) monocypher.$(O) blake2s-ref.$(O)
+stftp.$(O) stftp-noise.$(O): stftp.h stftp-noise.h
+endif
+
 all: $(LIB)
 
 $(LIB): $(OBJS)

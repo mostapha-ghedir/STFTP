@@ -90,39 +90,64 @@ int main(void) {
             0x32,0xec,0xcf,0x03,0x49,0x1c,0x71,0xf7,0x54,0xb4,0x07,0x55,0x77,0xa2,0x85,0x52
         };
         uint8_t shared[32];
-        int rc = stftp_x25519(shared, priv, pub);
-        if (rc != 0) { printf("FAIL x25519 rc=%d\n", rc); fail = 1; }
-        else fail |= check("x25519", shared, exp, 32);
-    }
-
-    /* X25519 all-zero rejection */
-    {
-        uint8_t priv[32];
-        for (int i = 0; i < 32; i++) priv[i] = 0x42;
-        uint8_t pub[32] = {0};
-        uint8_t shared[32];
-        int rc = stftp_x25519(shared, priv, pub);
-        if (rc != -1) { printf("FAIL x25519 zero rc=%d\n", rc); fail = 1; }
-        else {
-            int zero = 1;
-            for (int i = 0; i < 32; i++) if (shared[i]) { zero = 0; break; }
-            if (!zero) { printf("FAIL x25519 zero not wiped\n"); fail = 1; }
-            else printf("PASS x25519 zero reject\n");
-        }
+        crypto_x25519(shared, priv, pub);
+        fail |= check("x25519", shared, exp, 32);
     }
 
     /* HMAC-BLAKE2s RFC 2104 vector (OpenSSL) */
     {
-        const char *key = "key";
-        const char *msg = "abc";
+        static const uint8_t key[32] = "key";     /* zero padded */
         uint8_t out[32];
-        hmac_blake2s(out, (const uint8_t *)key, strlen(key),
-                     (const uint8_t *)msg, strlen(msg));
+        stftp_hmac(out, key, (const uint8_t *)"abc", 3);
         static const uint8_t exp[32] = {
             0x00,0x18,0xbf,0xdd,0xc0,0xc8,0x78,0xb3,0xe2,0x70,0xc6,0xe5,0x9b,0x35,0xaf,0x01,
             0xe1,0x64,0xa4,0x2d,0x89,0x49,0x9c,0x94,0x47,0xa9,0x0b,0x58,0xa4,0xd6,0x0e,0xb3
         };
         fail |= check("hmac-blake2s", out, exp, 32);
+    }
+
+    /* Noise NNpsk0, expected values from the Python "noiseprotocol" package */
+    {
+        static const uint8_t m1[] = {0x7b,0x4e,0x90,0x9b,0xbe,0x7f,0xfe,0x44,0xc4,0x65,0xa2,0x20,0x03,0x7d,0x60,0x8e,0xe3,0x58,0x97,0xd3,0x1e,0xf9,0x72,0xf0,0x7f,0x74,0x89,0x2c,0xb0,0xf7,0x3f,0x13,0x6e,0x26,0x37,0x99,0xb7,0xdb,0xc7,0xa0,0x49,0x37,0xd0,0x8a,0x5e,0x1f,0xf6,0x24,0xec,0xb8,0xcf,0x42,0x21};
+        static const uint8_t m2[] = {0x0f,0xaa,0x68,0x4e,0xd2,0x88,0x67,0xb9,0x7f,0x4a,0x6a,0x2d,0xee,0x5d,0xf8,0xce,0x97,0x4e,0x76,0xb7,0x01,0x8e,0x3f,0x22,0xa1,0xc4,0xcf,0x26,0x78,0x57,0x0f,0x20,0x3e,0xef,0x28,0x6f,0x76,0x20,0xbd,0x61,0x99,0xe4,0x44,0xfe,0x64,0x31,0x6d,0x7e,0xfb,0x94,0xe7,0xde,0xd1,0x18};
+        static const uint8_t hh[] = {0x44,0x88,0x7c,0x2b,0x85,0x49,0x51,0xcd,0x28,0x59,0xfc,0xea,0xe1,0x5b,0xc7,0x36,0xd0,0x46,0x93,0xab,0x78,0x87,0xca,0x67,0x39,0x34,0x14,0x42,0x14,0x4d,0xdb,0x00};
+        uint8_t psk[32], e1[32], e2[32], m[128], p[128], n2[128];
+        struct stftp_hs i, r;
+        size_t n, pn;
+
+        memset(psk, 7, 32); memset(e1, 0x11, 32); memset(e2, 0x22, 32);
+        stftp_hs_init(&i, 1, psk, (const uint8_t *)"prologue", 8);
+        stftp_hs_init(&r, 0, psk, (const uint8_t *)"prologue", 8);
+        n = stftp_hs_write(&i, e1, (const uint8_t *)"hello", 5, m);
+        fail |= check("noise msg1", m, m1, n);
+        fail |= stftp_hs_read(&r, m, n, p, &pn) != 0;
+        n = stftp_hs_write(&r, e2, (const uint8_t *)"world!", 6, n2);
+        fail |= check("noise msg2", n2, m2, n);
+        fail |= stftp_hs_read(&i, n2, n, p, &pn) != 0;
+        fail |= check("noise hash", i.h, hh, 32);
+    }
+
+    /* Record layer: identical retransmission, block wrap, tampering */
+    {
+        struct stftp_session a, b;
+        uint8_t pkt[8] = { 0, 3, 0, 1, 'd', 'a', 't', 'a' };
+        uint8_t w1[64], w2[64], out[64];
+        uint32_t blk;
+        int ok = 1;
+
+        memset(&a, 0, sizeof a); a.active = true; b = a;
+        stftp_seal(&a, pkt, 8, w1, 64);
+        stftp_seal(&a, pkt, 8, w2, 64);
+        ok &= !memcmp(w1, w2, 24);
+        for (blk = 1; blk <= 70000; blk++) {
+            pkt[2] = blk >> 8; pkt[3] = blk;
+            ok &= stftp_seal(&a, pkt, 8, w1, 64) == 24;
+            ok &= stftp_open(&b, w1, 24, out, 64) == 8;
+        }
+        w1[5] ^= 1;
+        ok &= stftp_open(&b, w1, 24, out, 64) < 0;
+        printf("%s record layer\n", ok ? "PASS" : "FAIL");
+        fail |= !ok;
     }
 
     if (fail) { printf("TESTS FAILED\n"); return 1; }

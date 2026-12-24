@@ -353,10 +353,14 @@ static void usage(int errcode)
 }
 
 enum long_only_options {
-    OPT_VERBOSITY	= 256
+    OPT_VERBOSITY	= 256,
+    OPT_KEY_FILE
 };
 
 static const struct option long_options[] = {
+#ifdef HAVE_STFTP
+    { "key-file",   required_argument, NULL, OPT_KEY_FILE },
+#endif
     { "ipv4",       no_argument,       NULL, '4' },
     { "ipv6",       no_argument,       NULL, '6' },
     { "verbose",    no_argument,       NULL, 'v' },
@@ -490,6 +494,15 @@ int main(int argc, char *argv[])
         case 'T':
             copt.tsize = false;
             break;
+#ifdef HAVE_STFTP
+        case OPT_KEY_FILE:
+            if (tftp_set_key_file(optarg)) {
+                fprintf(stderr, "%s: cannot load key file %s: %s\n",
+                        _progname, optarg, strerror(errno));
+                exit(EX_NOINPUT);
+            }
+            break;
+#endif
         case 'N':
             copt.no_options = true;
             break;

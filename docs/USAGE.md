@@ -1,44 +1,34 @@
 # USAGE
 
-UNTESTED - do not use in production.
+EXPERIMENTAL: not audited, not formally verified. Do not use in production.
 
 ## Build
 
-```
-./autogen.sh
-./configure
-make
-```
+    ./configure            # ./autogen.sh first if configure is missing
+    make
 
-Disable S-TFTP:
-```
-./configure --disable-stftp
-make
-```
+`./configure --disable-stftp` builds plain TFTP only.
 
-## Key generation
+## Keys
 
-Server key file (one line per device):
-```
-<kid 16 hex> <psk 64 hex> <rights> <directory> <max_size>
-```
-Client key file (one line):
-```
-<kid 16 hex> <psk 64 hex>
-```
+Generate a kid and a key with `openssl rand -hex 8` and `openssl rand -hex 32`.
+Both files must be mode 0600.
 
-Key files must not be group- or world-readable.
+    server:  <kid> <psk> <r|w|rw> <directory> <max upload bytes>
+    client:  <kid> <psk>
 
-## Server
+The directory is absolute, and relative to the server root when `-s` is used.
 
-```
-tftpd --key-file /path/to/server.keys ...
-```
+## Run
 
-## Client
+    tftpd -L -s -c -p -U 000 --key-file /etc/stftp.keys /srv/tftp
+    tftp --key-file device.key -m binary server -c get boot.img
 
-```
-tftp --key-file /path/to/client.key server file
-```
+## Behaviour
 
-Client rejects `--no-options` with `--key-file`.
+- A server with `--key-file` refuses plain TFTP requests.
+- The client never falls back to plain TFTP; `--no-options` is rejected.
+- The window is limited to 64 and rollover is always 0.
+- Keys are read at startup only; restart tftpd after changing them.
+- `-c` is needed to upload files that do not exist yet. Uploads need write
+  access to the device directory (temporary file, then rename).

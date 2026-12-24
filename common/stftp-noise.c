@@ -1,201 +1,175 @@
-#include "stftp-noise.h"
-
+#include "config.h"
 #include <string.h>
-
+#include "stftp-noise.h"
 #include "crypto/monocypher.h"
 #include "crypto/blake2.h"
-#include "stftp.h"
 
-static void hash(const uint8_t *data, size_t len, uint8_t out[32]) {
+void stftp_hmac(uint8_t out[32], const uint8_t key[32],
+                const uint8_t *msg, size_t len)
+{
+    uint8_t pad[64], inner[32];
     blake2s_state st;
+    int i;
+
+    for (i = 0; i < 64; i++)
+        pad[i] = (i < 32 ? key[i] : 0) ^ 0x36;
     blake2s_init(&st, 32);
-    blake2s_update(&st, data, len);
+    blake2s_update(&st, pad, 64);
+    blake2s_update(&st, msg, len);
+    blake2s_final(&st, inner, 32);
+    for (i = 0; i < 64; i++)
+        pad[i] ^= 0x36 ^ 0x5c;
+    blake2s_init(&st, 32);
+    blake2s_update(&st, pad, 64);
+    blake2s_update(&st, inner, 32);
     blake2s_final(&st, out, 32);
+    crypto_wipe(pad, sizeof pad);
+    crypto_wipe(inner, sizeof inner);
+    crypto_wipe(&st, sizeof st);
 }
 
-static void mix_hash(stftp_noise_symmetric_t *s, const uint8_t *data, size_t len) {
-    uint8_t buf[32 + 4096];
-    /* h || data */
-    memcpy(buf, s->h, 32);
-    if (len > 4096) len = 4096;
-    memcpy(buf + 32, data, len);
-    hash(buf, 32 + len, s->h);
-}
+/* Noise HKDF with 2 or 3 outputs; out1 may alias ck */
+static void hkdf(const uint8_t ck[32], const uint8_t *ikm, size_t len,
+                 uint8_t *out1, uint8_t *out2, uint8_t *out3)
+{
+    uint8_t tmp[32], t[33], a[32], b[32];
 
-static void mix_key(stftp_noise_symmetric_t *s, const uint8_t *ikm, size_t len) {
-    uint8_t prk[32];
-    hmac_blake2s(prk, s->ck, 32, ikm, len);
-    /* output1 = HMAC(prk, 0x01) */
-    uint8_t one = 0x01;
-    hmac_blake2s(s->ck, prk, 32, &one, 1);
-    /* temp_k = HMAC(prk, ck || 0x02) */
-    uint8_t buf[33];
-    memcpy(buf, s->ck, 32);
-    buf[32] = 0x02;
-    hmac_blake2s(s->k, prk, 32, buf, 33);
-    s->n = 0;
-    s->has_key = 1;
-    crypto_wipe(prk, 32);
-}
-
-static void mix_key_and_hash(stftp_noise_symmetric_t *s, const uint8_t *ikm, size_t len) {
-    uint8_t prk[32];
-    hmac_blake2s(prk, s->ck, 32, ikm, len);
-    uint8_t one = 0x01;
-    uint8_t t1[32], t2[32], t3[32];
-    hmac_blake2s(t1, prk, 32, &one, 1);
-    uint8_t buf[33];
-    memcpy(buf, t1, 32); buf[32] = 0x02;
-    hmac_blake2s(t2, prk, 32, buf, 33);
-    memcpy(buf, t2, 32); buf[32] = 0x03;
-    hmac_blake2s(t3, prk, 32, buf, 33);
-    memcpy(s->ck, t1, 32);
-    /* mix hash with t2 */
-    mix_hash(s, t2, 32);
-    memcpy(s->k, t3, 32);
-    s->n = 0;
-    s->has_key = 1;
-    crypto_wipe(prk, 32);
-}
-
-static void encrypt_and_hash(stftp_noise_symmetric_t *s, const uint8_t *pt, size_t ptlen,
-                            uint8_t *ct, size_t *ctlen) {
-    if (s->has_key) {
-        uint8_t nonce[12] = {0};
-        /* n as 96-bit little-endian in last 8 bytes? Noise uses 64-bit nonce padded */
-        for (int i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)((s->n >> (8 * i)) & 0xff);
-        crypto_aead_ctx ctx;
-        crypto_aead_init_ietf(&ctx, s->k, nonce);
-        uint8_t mac[16];
-        crypto_aead_write(&ctx, ct, mac, s->h, 32, pt, ptlen);
-        /* append tag */
-        memcpy(ct + ptlen, mac, 16);
-        *ctlen = ptlen + 16;
-        mix_hash(s, ct, *ctlen);
-        s->n++;
-    } else {
-        memcpy(ct, pt, ptlen);
-        *ctlen = ptlen;
-        mix_hash(s, ct, *ctlen);
+    stftp_hmac(tmp, ck, ikm, len);
+    t[0] = 1;
+    stftp_hmac(a, tmp, t, 1);
+    memcpy(t, a, 32);
+    t[32] = 2;
+    stftp_hmac(b, tmp, t, 33);
+    if (out3) {
+        memcpy(t, b, 32);
+        t[32] = 3;
+        stftp_hmac(out3, tmp, t, 33);
     }
+    memcpy(out1, a, 32);
+    memcpy(out2, b, 32);
+    crypto_wipe(tmp, 32);
+    crypto_wipe(t, 33);
+    crypto_wipe(a, 32);
+    crypto_wipe(b, 32);
 }
 
-static int decrypt_and_hash(stftp_noise_symmetric_t *s, const uint8_t *ct, size_t ctlen,
-                           uint8_t *pt, size_t *ptlen) {
-    if (s->has_key) {
-        if (ctlen < 16) return -1;
-        size_t plen = ctlen - 16;
-        uint8_t nonce[12] = {0};
-        for (int i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)((s->n >> (8 * i)) & 0xff);
-        crypto_aead_ctx ctx;
-        crypto_aead_init_ietf(&ctx, s->k, nonce);
-        int rc = crypto_aead_read(&ctx, pt, ct + plen, s->h, 32, ct, plen);
-        if (rc != 0) return -1;
-        *ptlen = plen;
-        mix_hash(s, ct, ctlen);
-        s->n++;
-        return 0;
-    } else {
-        memcpy(pt, ct, ctlen);
-        *ptlen = ctlen;
-        mix_hash(s, ct, ctlen);
-        return 0;
+static void mix_hash(struct stftp_hs *hs, const uint8_t *data, size_t len)
+{
+    blake2s_state st;
+
+    blake2s_init(&st, 32);
+    blake2s_update(&st, hs->h, 32);
+    blake2s_update(&st, data, len);
+    blake2s_final(&st, hs->h, 32);
+}
+
+static void mix_key(struct stftp_hs *hs, const uint8_t ikm[32])
+{
+    hkdf(hs->ck, ikm, 32, hs->ck, hs->k, NULL);
+    hs->n = 0;
+}
+
+static void mix_psk(struct stftp_hs *hs)
+{
+    uint8_t th[32];
+
+    hkdf(hs->ck, hs->psk, 32, hs->ck, th, hs->k);
+    mix_hash(hs, th, 32);
+    hs->n = 0;
+    crypto_wipe(th, 32);
+}
+
+static void nonce_of(uint8_t nonce[12], uint64_t n)
+{
+    int i;
+
+    memset(nonce, 0, 4);
+    for (i = 0; i < 8; i++)
+        nonce[4 + i] = n >> (8 * i);
+}
+
+void stftp_hs_init(struct stftp_hs *hs, int initiator, const uint8_t psk[32],
+                   const uint8_t *prologue, size_t prologue_len)
+{
+    static const char name[] = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
+    blake2s_state st;
+
+    memset(hs, 0, sizeof *hs);
+    hs->initiator = initiator;
+    memcpy(hs->psk, psk, 32);
+    blake2s_init(&st, 32);
+    blake2s_update(&st, name, sizeof name - 1);
+    blake2s_final(&st, hs->h, 32);
+    memcpy(hs->ck, hs->h, 32);
+    mix_hash(hs, prologue, prologue_len);
+}
+
+/* A message is: e(32) | encrypted payload | tag(16) */
+size_t stftp_hs_write(struct stftp_hs *hs, const uint8_t e_priv[32],
+                      const uint8_t *payload, size_t plen, uint8_t *out)
+{
+    uint8_t nonce[12], dh[32];
+    crypto_aead_ctx ctx;
+
+    if (hs->initiator)
+        mix_psk(hs);            /* psk0: first message only */
+    memcpy(hs->e_priv, e_priv, 32);
+    crypto_x25519_public_key(out, hs->e_priv);
+    mix_hash(hs, out, 32);
+    mix_key(hs, out);           /* required in PSK handshakes */
+    if (!hs->initiator) {
+        crypto_x25519(dh, hs->e_priv, hs->re);
+        mix_key(hs, dh);
+        crypto_wipe(dh, 32);
     }
+    nonce_of(nonce, hs->n++);
+    crypto_aead_init_ietf(&ctx, hs->k, nonce);
+    crypto_aead_write(&ctx, out + 32, out + 32 + plen, hs->h, 32,
+                      payload, plen);
+    crypto_wipe(&ctx, sizeof ctx);
+    mix_hash(hs, out + 32, plen + 16);
+    return plen + 48;
 }
 
-void stftp_noise_init(stftp_noise_handshake_t *hs, int initiator,
-                      const uint8_t psk[STFTP_NOISE_PSK_LEN],
-                      const uint8_t *prologue, size_t prologue_len) {
-    memset(hs, 0, sizeof(*hs));
-    hs->is_initiator = initiator;
-    memcpy(hs->psk, psk, STFTP_NOISE_PSK_LEN);
-    const char *name = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
-    hash((const uint8_t *)name, strlen(name), hs->sym.h);
-    memcpy(hs->sym.ck, hs->sym.h, 32);
-    hs->sym.has_key = 0;
-    if (prologue && prologue_len) mix_hash(&hs->sym, prologue, prologue_len);
-}
+int stftp_hs_read(struct stftp_hs *hs, const uint8_t *msg, size_t len,
+                  uint8_t *payload, size_t *plen)
+{
+    uint8_t nonce[12], dh[32];
+    crypto_aead_ctx ctx;
+    size_t n;
+    int rv;
 
-int stftp_noise_write_message(stftp_noise_handshake_t *hs,
-                              const uint8_t *payload, size_t payload_len,
-                              uint8_t *out, size_t *out_len) {
-    size_t pos = 0;
-    /* psk token */
-    mix_key_and_hash(&hs->sym, hs->psk, STFTP_NOISE_PSK_LEN);
-    if (hs->is_initiator) {
-        /* e token */
-        /* generate ephemeral key */
-        /* use crypto_wipe + random? We need randomness; use /dev/urandom? For now zero is placeholder */
-        /* In real code, generate random private key. Here we leave as caller-provided? */
-        /* We'll generate using monocypher? No RNG in monocypher. Use system. */
-        /* For simplicity, assume hs->e_priv already set by caller. */
-        crypto_x25519_public_key(hs->e_pub, hs->e_priv);
-        memcpy(out + pos, hs->e_pub, 32); pos += 32;
-        mix_hash(&hs->sym, hs->e_pub, 32);
-        /* ee/es not in first message for NN? NN first message only e. psk0 adds psk. */
-        /* encrypt payload */
-        size_t ctlen;
-        encrypt_and_hash(&hs->sym, payload, payload_len, out + pos, &ctlen);
-        pos += ctlen;
-        *out_len = pos;
-        return 0;
-    } else {
-        /* responder second message: e, ee */
-        crypto_x25519_public_key(hs->e_pub, hs->e_priv);
-        memcpy(out + pos, hs->e_pub, 32); pos += 32;
-        mix_hash(&hs->sym, hs->e_pub, 32);
-        /* ee */
-        uint8_t shared[32];
-        crypto_x25519(shared, hs->e_priv, hs->re);
-        mix_key(&hs->sym, shared, 32);
-        crypto_wipe(shared, 32);
-        size_t ctlen;
-        encrypt_and_hash(&hs->sym, payload, payload_len, out + pos, &ctlen);
-        pos += ctlen;
-        *out_len = pos;
-        return 0;
+    if (len < 48)
+        return -1;
+    n = len - 48;
+    if (!hs->initiator)
+        mix_psk(hs);
+    memcpy(hs->re, msg, 32);
+    mix_hash(hs, hs->re, 32);
+    mix_key(hs, hs->re);
+    if (hs->initiator) {
+        uint8_t zero[32] = { 0 };
+
+        crypto_x25519(dh, hs->e_priv, hs->re);
+        if (!crypto_verify32(dh, zero))
+            return -1;
+        mix_key(hs, dh);
+        crypto_wipe(dh, 32);
     }
+    nonce_of(nonce, hs->n++);
+    crypto_aead_init_ietf(&ctx, hs->k, nonce);
+    rv = crypto_aead_read(&ctx, payload, msg + 32 + n, hs->h, 32,
+                          msg + 32, n);
+    crypto_wipe(&ctx, sizeof ctx);
+    if (rv)
+        return -1;
+    mix_hash(hs, msg + 32, n + 16);
+    *plen = n;
+    return 0;
 }
 
-int stftp_noise_read_message(stftp_noise_handshake_t *hs,
-                             const uint8_t *msg, size_t msg_len,
-                             uint8_t *payload, size_t *payload_len) {
-    size_t pos = 0;
-    mix_key_and_hash(&hs->sym, hs->psk, STFTP_NOISE_PSK_LEN);
-    if (hs->is_initiator) {
-        /* responder message: e, ee */
-        if (msg_len < 32) return -1;
-        memcpy(hs->re, msg + pos, 32); pos += 32;
-        mix_hash(&hs->sym, hs->re, 32);
-        uint8_t shared[32];
-        crypto_x25519(shared, hs->e_priv, hs->re);
-        mix_key(&hs->sym, shared, 32);
-        crypto_wipe(shared, 32);
-        size_t plen;
-        if (decrypt_and_hash(&hs->sym, msg + pos, msg_len - pos, payload, &plen) != 0) return -1;
-        *payload_len = plen;
-        return 0;
-    } else {
-        /* initiator message: e */
-        if (msg_len < 32) return -1;
-        memcpy(hs->re, msg + pos, 32); pos += 32;
-        mix_hash(&hs->sym, hs->re, 32);
-        size_t plen;
-        if (decrypt_and_hash(&hs->sym, msg + pos, msg_len - pos, payload, &plen) != 0) return -1;
-        *payload_len = plen;
-        return 0;
-    }
-}
-
-void stftp_noise_split(stftp_noise_handshake_t *hs,
-                       uint8_t k1[STFTP_NOISE_KEY_LEN],
-                       uint8_t k2[STFTP_NOISE_KEY_LEN]) {
-    uint8_t prk[32];
-    hmac_blake2s(prk, hs->sym.ck, 32, (const uint8_t *)"", 0);
-    uint8_t one = 0x01;
-    hmac_blake2s(k1, prk, 32, &one, 1);
-    uint8_t buf[33];
-    memcpy(buf, k1, 32); buf[32] = 0x02;
-    hmac_blake2s(k2, prk, 32, buf, 33);
-    crypto_wipe(prk, 32);
+void stftp_hs_split(const struct stftp_hs *hs, uint8_t i2r[32],
+                    uint8_t r2i[32])
+{
+    hkdf(hs->ck, (const uint8_t *)"", 0, i2r, r2i, NULL);
 }

@@ -12,6 +12,11 @@ include ../MRULES
 OBJS  = tftpd.$(O) recvfrom.$(O) misc.$(O) path.$(O) listen.$(O) \
 	strlist.$(O) remap.$(O) cap.$(O) logging.$(O) version.$(O)
 
+ifeq ($(STFTP),yes)
+OBJS += stftpd.$(O)
+tftpd.$(O): stftpd.h ../common/stftp.h
+endif
+
 all: tftpd$(X) tftpd.8
 
 tftpd$(X): $(OBJS) $(filter %.a,$(TFTPD_LIBS))

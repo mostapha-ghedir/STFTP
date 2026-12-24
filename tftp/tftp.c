@@ -26,6 +26,32 @@ struct peer {
 };
 static struct peer peer = { .sock = -1 };
 
+#ifdef HAVE_STFTP
+#include "common/stftp.h"
+
+static struct {
+    bool enabled;               /* --key-file given */
+    uint8_t kid[8], psk[32];
+    struct stftp_hs hs;
+    struct stftp_session s;
+} sec;
+
+int tftp_set_key_file(const char *path)
+{
+    if (stftp_load_client_key(path, sec.kid, sec.psk))
+        return -1;
+    sec.enabled = true;
+    return 0;
+}
+
+/* Waiting for an authentic OACK */
+#define SEC_PENDING (sec.enabled && !sec.s.active)
+#define SEC_USED (sec.enabled)
+#else
+#define SEC_PENDING false
+#define SEC_USED false
+#endif
+
 static uintmax_t timeout;
 static sigjmp_buf timeoutbuf;
 static sigjmp_buf *active_timeoutbuf = &timeoutbuf;
@@ -48,6 +74,7 @@ static inline struct optreq *optreq_init(struct optreq *optreq)
 }
 
 static int nak(const char *, int, const char *);
+static int client_send(const void *, int);
 static int makerequest(struct tftphdr **, struct optreq *,
                        int, const char *, const char *);
 static bool
@@ -99,7 +126,7 @@ static int client_recv_time(void *packet, int length, union sock_addr *from,
              !(address_match(&peer.addr, from) ||
                (!peer.connected && copt.unsafe)));
 
-    if (!peer.connected) {
+    if (!peer.connected && !SEC_PENDING) {
         peer.addr = *from;
         peer.addrlen = fromlen;
         if (!connect(peer.sock, &from->sa, fromlen))
@@ -109,21 +136,102 @@ static int client_recv_time(void *packet, int length, union sock_addr *from,
     return n;
 }
 
+/* Send to the peer, sealing once a session exists */
+static int client_send(const void *packet, int length)
+{
+#ifdef HAVE_STFTP
+    return stftp_send(&sec.s, peer.sock, packet, length, &peer.addr.sa,
+                      peer.addrlen);
+#else
+    return sendto(peer.sock, packet, length, 0, &peer.addr.sa, peer.addrlen);
+#endif
+}
+
 static int client_xfer_send(void *vctx, const void *packet, int length)
 {
     (void)vctx;
     if (copt.trace)
         tpacket("sent", packet, length);
-    return sendto(peer.sock, packet, length, 0, &peer.addr.sa,
-                  peer.addrlen) == length ? 0 : -1;
+    return client_send(packet, length) == length ? 0 : -1;
 }
 
 static int client_xfer_recv(void *vctx, void *packet, int length)
 {
     struct client_xfer_context *ctx = vctx;
 
+#ifdef HAVE_STFTP
+    if (sec.s.active) {
+        static uint8_t wire[STFTP_MAX_WIRE];
+        int n;
+
+        do {
+            n = client_recv_time(wire, sizeof wire, &ctx->from,
+                                 &ctx->timeout);
+            if (n < 0)
+                return n;
+            n = stftp_deliver(&sec.s, wire, n, packet, length);
+        } while (n < 0);        /* drop unauthenticated packets */
+        return n;
+    }
+#endif
     return client_recv_time(packet, length, &ctx->from, &ctx->timeout);
 }
+
+#ifdef HAVE_STFTP
+/*
+ * Check a reply to a secure request. An authentic OACK is rewritten in
+ * place as a plain OACK holding P2 and its length returned; anything
+ * else returns -1 and is ignored.
+ */
+static int sec_open_oack(struct tftphdr *tp, int n, int size,
+                         const union sock_addr *from)
+{
+    const char *cp = (const char *)&tp->th_stuff;
+    const char *end = (const char *)tp + n;
+    uint8_t p2[STFTP_MAX_P2];
+    size_t p2len;
+
+    if (n < 2 + (int)sizeof "stftp" + 1 || ntohs(tp->th_opcode) != OACK ||
+        end[-1] || memcmp(cp, "stftp", sizeof "stftp"))
+        return -1;
+    cp += sizeof "stftp";
+    if (cp + strlen(cp) + 1 != end ||
+        stftp_client_finish(&sec.hs, cp, p2, &p2len, &sec.s) ||
+        p2len + 2 > (size_t)size)
+        return -1;
+    stftp_wipe(&sec.hs, sizeof sec.hs);
+    memcpy(tp->th_stuff, p2, p2len);
+
+    /* Now lock on to this transfer ID */
+    peer.addr = *from;
+    if (!connect(peer.sock, &from->sa, peer.addrlen))
+        peer.connected = true;
+    return p2len + 2;
+}
+
+/* Turn a plain request into the secure form */
+static int sec_wrap_request(struct tftphdr **pkt, int size, int request)
+{
+    static const char outer[] = "\0octet\0stftp";
+    char value[STFTP_MAX_VALUE];
+    struct tftphdr *tp;
+    char *p;
+
+    if (size - 2 > STFTP_MAX_P1 ||
+        stftp_client_request(&sec.hs, sec.kid, sec.psk, request,
+                             (const uint8_t *)*pkt + 2, size - 2, value)) {
+        xfree(*pkt);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    xfree(*pkt);
+    *pkt = tp = xmalloc(2 + sizeof outer + strlen(value) + 1);
+    tp->th_opcode = htons(request);
+    p = mempcpy(tp->th_stuff, outer, sizeof outer);
+    p = mempcpy(p, value, strlen(value) + 1);
+    return p - (char *)tp;
+}
+#endif
 
 static void client_xfer_received(void *vctx, const struct tftphdr *packet,
                                  int length)
@@ -334,6 +442,15 @@ int tftp_sendfile(int fd, const char *name, const char *mode)
             err = EX_OSERR;
             goto abort;
         }
+#ifdef HAVE_STFTP
+        if (sec.enabled) {
+            n = sec_open_oack(response, n, TFTP_REPLY_MAX_PACKET_SIZE, &from);
+            if (n < 0)
+                goto wait_for_reply;
+            if (n == 2)
+                break;          /* no options granted */
+        }
+#endif
         if (n < 2)
             goto wait_for_reply;
         if (copt.trace)
@@ -498,6 +615,14 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
             err = EX_OSERR;
             goto abort;
         }
+#ifdef HAVE_STFTP
+        if (sec.enabled) {
+            n = sec_open_oack(initial_packet, n, TFTP_REPLY_MAX_PACKET_SIZE,
+                              &from);
+            if (n < 0)
+                goto wait_for_reply;
+        }
+#endif
         initial_packet_len = n;
         if (n < 2)
             goto wait_for_reply;
@@ -510,7 +635,8 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
             goto abort;
         }
         if (opcode == OACK) {
-            if (!parse_oack(&optack, &optreq, initial_packet, n)) {
+            if (!(SEC_USED && n == 2) &&
+                !parse_oack(&optack, &optreq, initial_packet, n)) {
                 print_proto_error(name, "option response");
                 nak(name, EOPTNEG, "Invalid option response");
                 err = EX_PROTOCOL;
@@ -624,6 +750,14 @@ makerequest(struct tftphdr **pkt, struct optreq *optreq,
     modelen = strlen(mode) + 1;
     cp = optionbuf;
 
+#ifdef HAVE_STFTP
+    sec.s.active = false;       /* every transfer has a new handshake */
+    if (sec.enabled && copt.no_options) {
+        errno = EINVAL;         /* --key-file needs options */
+        return -1;
+    }
+#endif
+
     if (copt.no_options) {
         /* Reset all options */
         optreq_init(optreq);
@@ -632,6 +766,15 @@ makerequest(struct tftphdr **pkt, struct optreq *optreq,
         optreq->options = 0;
         optreq->blksize = tftp_max_blksize(peer.sock, &peer.addr);
         optreq->window  = xopt.max_windowsize;
+#ifdef HAVE_STFTP
+        if (sec.enabled) {
+            if (xopt.blksize <= 0 &&
+                optreq->blksize >= SEGSIZE + STFTP_TAG)
+                optreq->blksize -= STFTP_TAG;
+            if (optreq->window > STFTP_MAX_WINDOW)
+                optreq->window = STFTP_MAX_WINDOW;
+        }
+#endif
 
         if (optreq->blksize != SEGSIZE) {
             optreq->options |= 1 << PO_BLKSIZE;
@@ -679,6 +822,10 @@ makerequest(struct tftphdr **pkt, struct optreq *optreq,
     cp = mempcpy(cp, mode, modelen);
     memcpy(cp, optionbuf, optionlen);
 
+#ifdef HAVE_STFTP
+    if (sec.enabled)
+        return sec_wrap_request(pkt, pktsize, request);
+#endif
     return pktsize;
 }
 
@@ -767,8 +914,7 @@ static int nak(const char *name, int error, const char *msg)
 
     if (copt.trace)
         tpacket("sent", tp, length);
-    if (sendto(peer.sock, tp, length, 0,
-               &peer.addr.sa, peer.addrlen) != length) {
+    if (client_send(tp, length) != length) {
         err = errno;
         if (name)
             print_os_error(name, "send", err);
