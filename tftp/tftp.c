@@ -6,6 +6,7 @@
  * Copyright (C) 2026 H. Peter Anvin <hpa@zytor.com>
  */
 
+#include <ctype.h>
 #include "common/tftpsubs.h"
 #include "common/tftp-io.h"
 #include "common/tftp-xfer.h"
@@ -47,6 +48,9 @@ int tftp_set_key_file(const char *path)
 /* Waiting for an authentic OACK */
 #define SEC_PENDING (sec.enabled && !sec.s.active)
 #define SEC_USED (sec.enabled)
+
+/* Unauthenticated: only shown if the handshake fails, never acted upon */
+static char sec_peer_error[96];
 #else
 #define SEC_PENDING false
 #define SEC_USED false
@@ -184,6 +188,28 @@ static int client_xfer_recv(void *vctx, void *packet, int length)
  * place as a plain OACK holding P2 and its length returned; anything
  * else returns -1 and is ignored.
  */
+static void sec_note_error(const struct tftphdr *tp, int n)
+{
+    const char *msg = (const char *)tp + 4;
+    int i;
+
+    if (n < 4 || ntohs(tp->th_opcode) != ERROR)
+        return;
+    for (i = 0; i < n - 4 && i < (int)sizeof sec_peer_error - 1 && msg[i]; i++)
+        sec_peer_error[i] = isprint((unsigned char)msg[i]) ? msg[i] : '?';
+    sec_peer_error[i] = '\0';
+}
+
+static void sec_report_failure(const char *name)
+{
+    if (*sec_peer_error)
+        fprintf(stderr, "tftp: %s: handshake failed; unverified server error: "
+                "%s\n", name, sec_peer_error);
+    else
+        fprintf(stderr, "tftp: %s: handshake failed: no authenticated reply "
+                "(check the key and the server)\n", name);
+}
+
 static int sec_open_oack(struct tftphdr *tp, int n, int size,
                          const union sock_addr *from)
 {
@@ -192,6 +218,7 @@ static int sec_open_oack(struct tftphdr *tp, int n, int size,
     uint8_t p2[STFTP_MAX_P2];
     size_t p2len;
 
+    sec_note_error(tp, n);
     if (n < 2 + (int)sizeof "stftp" + 1 || ntohs(tp->th_opcode) != OACK ||
         end[-1] || memcmp(cp, "stftp", sizeof "stftp"))
         return -1;
@@ -426,6 +453,14 @@ int tftp_sendfile(int fd, const char *name, const char *mode)
     for (;;) {
         timeout = xopt.rexmtval;
         (void)sigsetjmp(timeoutbuf, 1);
+#ifdef HAVE_STFTP
+        /* Waits of 1, 2, 4 and 8 retransmission intervals, then give up */
+        if (sec.enabled && timeout > 8 * xopt.rexmtval) {
+            sec_report_failure(name);
+            err = EX_PROTOCOL;
+            goto abort;
+        }
+#endif
         if (copt.trace)
             tpacket("sent", req, size);
         if (sendto(peer.sock, req, size, 0, &peer.addr.sa, peer.addrlen)
@@ -609,6 +644,14 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
     for (;;) {
         timeout = xopt.rexmtval;
         (void)sigsetjmp(timeoutbuf, 1);
+#ifdef HAVE_STFTP
+        /* Waits of 1, 2, 4 and 8 retransmission intervals, then give up */
+        if (sec.enabled && timeout > 8 * xopt.rexmtval) {
+            sec_report_failure(name);
+            err = EX_PROTOCOL;
+            goto abort;
+        }
+#endif
         if (copt.trace)
             tpacket("sent", req, size);
         if (sendto(peer.sock, req, size, 0, &peer.addr.sa, peer.addrlen) != size) {
@@ -771,6 +814,7 @@ makerequest(struct tftphdr **pkt, struct optreq *optreq,
 
 #ifdef HAVE_STFTP
     stftp_end(&sec.s);          /* every transfer has a new handshake */
+    sec_peer_error[0] = '\0';
     if (sec.enabled && copt.no_options) {
         errno = EINVAL;         /* --key-file needs options */
         return -1;

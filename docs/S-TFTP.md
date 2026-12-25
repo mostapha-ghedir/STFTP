@@ -87,3 +87,13 @@ cleartext request (which is empty for S-TFTP).
 - Plain TFTP behavior must not change when S-TFTP is off.
 - Small commits. Add tests with every feature.
 - Never claim something works without showing the command output.
+
+## Implementation notes (differences and limits)
+- A permission or file error found after authentication is sent as one
+  encrypted ERROR following the OACK, not as a plain ERROR.
+- The kid and P1 tag are verified by the listener before fork(). Invalid
+  secure requests get no reply; plain requests get a short ERROR.
+- The client gives up a handshake after waits of 1, 2, 4 and 8 times the
+  retransmission interval.
+- File names are relative to the device directory.
+- The half-open limit is per listener process; inetd instances do not share it.

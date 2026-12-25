@@ -150,7 +150,11 @@ static bool sec_pending;        /* request verified, OACK not yet built */
 static struct stftp_session sec;
 static struct stftp_hs sec_hs;
 static struct stftp_key sec_dev; /* the authenticated device */
-static int64_t *sec_slot;
+static uint8_t sec_p1[STFTP_MAX_P1 + 1];    /* the authenticated request */
+static size_t sec_p1len;
+
+static bool sec_screen(const struct tftphdr *, int, int,
+                       const union sock_addr *);
 
 static void sec_nak_pending(struct tftphdr *, int);
 static void sec_proven(void);
@@ -1284,6 +1288,11 @@ int main(int argc, char **argv)
          * Now that we have read the request packet from the UDP
          * socket, we fork and go back to listening to the socket.
          */
+#ifdef HAVE_STFTP
+        /* Unauthenticated requests end here: no process is created */
+        if (sec_required && !sec_screen(tp, n, fd, &from))
+            continue;
+#endif
         fflush(NULL);
         pid = fork();
         if (pid < 0) {
@@ -1295,6 +1304,10 @@ int main(int argc, char **argv)
         }
 
         random_post_fork_parent();
+#ifdef HAVE_STFTP
+        stftp_wipe(&sec_hs, sizeof sec_hs);
+        stftp_wipe(sec_p1, sizeof sec_p1);
+#endif
     }
 }
 
@@ -1405,7 +1418,7 @@ static void tftp_recvfile(const struct formats *, struct tftphdr *, int,
                           const char *, uintmax_t);
 
 #ifdef HAVE_STFTP
-static void sec_accept(const struct tftphdr *, int, uint8_t *, size_t *);
+static void sec_accept(void);
 static void sec_proven(void);
 static char *sec_confine(const char *);
 static int sec_check_upload(const char *, int, const struct formats *,
@@ -1443,11 +1456,8 @@ noreturn static void tftp(struct tftphdr *tp, int size)
     size_t oacklen;
 
 #ifdef HAVE_STFTP
-    static uint8_t p1[STFTP_MAX_P1 + 1];
-    size_t p1len = 0;
-
     if (sec_required) {
-        sec_accept(tp, size, p1, &p1len);   /* exits if not authentic */
+        sec_accept();           /* sec_screen() authenticated the request */
     } else
 #endif
     if (dopt.readonly && !is_read) {
@@ -1463,8 +1473,8 @@ noreturn static void tftp(struct tftphdr *tp, int size)
 #ifdef HAVE_STFTP
     if (sec_required) {
         /* The real request is the authenticated payload */
-        origfilename = cp = (char *)p1;
-        end = cp + p1len;
+        origfilename = cp = (char *)sec_p1;
+        end = cp + sec_p1len;
     }
 #endif
 
@@ -2694,10 +2704,33 @@ static void sec_cleanup(void)
     stftp_end(&sec);
 }
 
-/* Check form, key and tag; claim a half-open slot. Silent on failure. */
-static void sec_accept(const struct tftphdr *tp, int size,
-                       uint8_t *p1, size_t *p1len)
+static size_t sec_key_index;
+
+/* At most one line per second, so that a flood cannot fill the log */
+static void sec_log_reject(const char *why)
 {
+    static time_t last;
+    static unsigned long skipped;
+    time_t now = time(NULL);
+
+    if (now == last) {
+        skipped++;
+        return;
+    }
+    tftpd_log(LOG_WARNING, "rejected request: %s (%lu more not logged)",
+              why, skipped);
+    last = now;
+    skipped = 0;
+}
+
+/*
+ * Runs in the listener, before fork(): form, key identifier and tag only
+ * (no X25519). A plain request gets a short ERROR; a forged one, nothing.
+ */
+static bool sec_screen(const struct tftphdr *tp, int size, int fd,
+                       const union sock_addr *peeraddr)
+{
+    static const char refuse[] = "\0\5\0\2secure TFTP required";
     const char *cp = (const char *)&tp->th_stuff;
     const char *end = (const char *)tp + size;
     const char *f[4];
@@ -2714,24 +2747,35 @@ static void sec_accept(const struct tftphdr *tp, int size,
     }
     if (i != 4 || cp != end || *f[0] || !ascii_strcaseeq(f[1], "octet") ||
         strcmp(f[2], "stftp")) {
-        nak(EACCESS, "secure TFTP required");
-        exit(0);
+        (void)sendto(fd, refuse, sizeof refuse, 0, &peeraddr->sa,
+                     SOCKLEN(peeraddr));
+        sec_log_reject("not a secure request");
+        return false;
     }
 
     k = stftp_server_request(&sec_hs, &sec_keys, ntohs(tp->th_opcode), f[3],
-                             p1, p1len);
-    if (!k || !*p1len || p1[*p1len - 1]) {
-        tftpd_log(LOG_WARNING, "%s: request authentication failed", from_str);
-        exit(0);
+                             sec_p1, &sec_p1len);
+    if (!k || !sec_p1len || sec_p1[sec_p1len - 1]) {
+        sec_log_reject("authentication failed");
+        return false;
     }
-    sec_slot = stftpd_slot_claim(k - sec_keys.keys);
-    if (!sec_slot)
-        exit(0);
+    sec_key_index = k - sec_keys.keys;
+    stftpd_slot_reserve(sec_key_index);
+    return true;
+}
+
+/* In the worker: take over the slot and keep only this device's key */
+static void sec_accept(void)
+{
+    const struct stftp_key *k = &sec_keys.keys[sec_key_index];
+
+    if (stftpd_slot_register())
+        exit(0);                /* evicted by a newer request */
 
     atexit(sec_cleanup);
     sec_dev = *k;
     sec_dev.dir = xstrdup(k->dir);
-    stftp_free_keys(&sec_keys); /* keep only this device's data */
+    stftp_free_keys(&sec_keys);
     sec_pending = true;
 }
 
@@ -2762,8 +2806,7 @@ static struct tftphdr *sec_oack(const uint8_t *p2, size_t p2len,
 
 static void sec_proven(void)
 {
-    stftpd_slot_release(sec_slot);
-    sec_slot = NULL;
+    stftpd_slot_release();
     maxtimeout = sec_saved_maxtimeout;
     timeout = rexmtval;
 }

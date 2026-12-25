@@ -32,3 +32,14 @@ The directory is absolute, and relative to the server root when `-s` is used.
 - Keys are read at startup only; restart tftpd after changing them.
 - `-c` is needed to upload files that do not exist yet. Uploads need write
   access to the device directory (temporary file, then rename).
+- File names are relative to the device directory; a leading "/" is
+  ignored, so an absolute server path does not work.
+- If the handshake fails, the client says why after about 15 s. An error
+  text shown there is not authenticated.
+- At most 4 half-open sessions per key: a fifth request ends the oldest.
+  In inetd mode this limit is not shared between tftpd instances.
+
+## Tests
+
+    bash tests/test-stftp.sh    # as a normal user, about one minute
+

@@ -7,7 +7,9 @@ EXPERIMENTAL: not audited, not formally verified.
 - Keys, base64url, record layer, sequence recovery: common/stftp.c
 - Client request, OACK, callbacks: tftp/tftp.c (sec_*)
 - Server checks, permissions, OACK, uploads: tftpd/tftpd.c (sec_*)
-- Half-open limits (shared memory): tftpd/stftpd.c
+- Pre-fork request check: tftpd/tftpd.c (sec_screen)
+- Half-open limits, oldest evicted (shared memory): tftpd/stftpd.c
+- End-to-end tests: tests/test-stftp.sh
 
 ## Checked
 - Noise messages and hash equal the Python noiseprotocol package.
@@ -15,9 +17,14 @@ EXPERIMENTAL: not audited, not formally verified.
   duplication, wrong key, plain client, path traversal, size limit.
 - Plain TFTP GET with and without S-TFTP compiled in.
 
+- tests/test-stftp.sh passes, also with AddressSanitizer and UBSan.
+- 400 forged or plain requests created no process (strace).
+- Old and new plain client/server interoperate.
+
 ## Not checked
-IPv6, inetd/systemd, -u/jail combinations, concurrent load, session limits
-under flood, replay, fuzzing, memory sanitizers on tftp/tftpd, non-Linux.
+IPv6, inetd/systemd, -u/jail combinations, real network, concurrent load,
+fuzzing, constrained hardware, non-Linux. tests/test-tftp.sh did not
+complete on the test host, with the same first failures before S-TFTP.
 
 ## Targets (measured)
 - Session buffers are allocated per transfer: two of max(blksize,600)+20 bytes.
@@ -40,3 +47,7 @@ under flood, replay, fuzzing, memory sanitizers on tftp/tftpd, non-Linux.
 - A killed server process can leave a `.stftp-*.tmp` file.
 - Session slots are not shared between separate inetd invocations.
 - Man pages are not updated.
+- A flood of replayed genuine requests can evict a legitimate half-open
+  session before its client answers.
+- A plain request gets a short unauthenticated ERROR from the listener.
+
