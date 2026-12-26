@@ -139,6 +139,15 @@ int main(void) {
         stftp_seal(&a, pkt, 8, w1, 64);
         stftp_seal(&a, pkt, 8, w2, 64);
         ok &= !memcmp(w1, w2, 24);
+        {   /* the same nonce never yields a second, different record */
+            uint8_t other[8];
+
+            memcpy(other, pkt, 8);
+            other[7] ^= 1;
+            ok &= stftp_seal(&a, other, 8, w2, 64) == -1;
+            ok &= stftp_seal(&a, pkt, 8, w2, 64) == 24;
+            ok &= !memcmp(w1, w2, 24);
+        }
         for (blk = 1; blk <= 70000; blk++) {
             pkt[2] = blk >> 8; pkt[3] = blk;
             ok &= stftp_seal(&a, pkt, 8, w1, 64) == 24;

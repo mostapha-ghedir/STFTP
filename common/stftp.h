@@ -36,6 +36,8 @@ struct stftp_session {
     bool active;
     uint8_t *tx, *rx;           /* per-transfer buffers, see stftp_reserve() */
     size_t cap;
+    /* Tags of the last DATA records sealed, indexed by seq % window */
+    uint8_t sent_tag[STFTP_MAX_WINDOW][STFTP_TAG];
     int err_len;                /* the single ERROR packet, if sent */
     uint8_t err[600];
 };

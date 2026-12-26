@@ -320,6 +320,7 @@ static void start_session(struct stftp_session *s, const uint8_t tx[32],
     /* Buffers may already be reserved: leave them in place */
     s->tx_hi = s->rx_hi = 0;
     s->err_len = 0;
+    memset(s->sent_tag, 0, sizeof s->sent_tag);
     memcpy(s->ktx, tx, 32);
     memcpy(s->krx, rx, 32);
     s->active = true;
@@ -419,8 +420,33 @@ static void record_nonce(uint8_t nonce[12], uint16_t op, uint64_t seq)
 }
 
 /*
+ * A nonce may be used again only to rebuild the identical DATA record.  A
+ * different plaintext gives a different tag: such a record must not be sent,
+ * nor may a block that is too old to be checked.
+ */
+static int record_data_tag(struct stftp_session *s, uint64_t seq,
+                           const uint8_t tag[STFTP_TAG])
+{
+    uint8_t *slot = s->sent_tag[seq % STFTP_MAX_WINDOW];
+    uint64_t i;
+
+    if (seq > s->tx_hi) {
+        /* Forget the slots of any skipped blocks */
+        for (i = seq - 1; i > s->tx_hi && seq - i < STFTP_MAX_WINDOW; i--)
+            memset(s->sent_tag[i % STFTP_MAX_WINDOW], 0, STFTP_TAG);
+        memcpy(slot, tag, STFTP_TAG);
+        s->tx_hi = seq;
+        return 0;
+    }
+    if (s->tx_hi - seq >= STFTP_MAX_WINDOW)
+        return -1;
+    return crypto_verify16(slot, tag);
+}
+
+/*
  * The nonce derives from the block number on the wire, so a retransmission
- * of the same packet produces identical bytes.
+ * of the same packet produces identical bytes.  ACK records have an empty
+ * plaintext and are identical by construction.
  */
 int stftp_seal(struct stftp_session *s, const void *pkt, int len,
                void *out, int outsize)
@@ -437,7 +463,7 @@ int stftp_seal(struct stftp_session *s, const void *pkt, int len,
     if (op == OP_DATA || op == OP_ACK) {
         if (seq_recover(s->tx_hi, (in[2] << 8) | in[3], &seq))
             return -1;
-        if (seq > s->tx_hi)
+        if (op == OP_ACK && seq > s->tx_hi)
             s->tx_hi = seq;
     } else if (op != OP_ERROR) {
         return -1;
@@ -447,6 +473,10 @@ int stftp_seal(struct stftp_session *s, const void *pkt, int len,
     crypto_aead_init_ietf(&ctx, s->ktx, nonce);
     crypto_aead_write(&ctx, o + 4, o + len, o, 4, in + 4, len - 4);
     crypto_wipe(&ctx, sizeof ctx);
+    if (op == OP_DATA && record_data_tag(s, seq, o + len)) {
+        crypto_wipe(o, len + STFTP_TAG);
+        return -1;
+    }
     return len + STFTP_TAG;
 }
 
