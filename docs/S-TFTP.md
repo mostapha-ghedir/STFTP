@@ -90,7 +90,10 @@ cleartext request (which is empty for S-TFTP).
 
 ## Implementation notes (differences and limits)
 - A permission or file error found after authentication is sent as one
-  encrypted ERROR following the OACK, not as a plain ERROR.
+  encrypted ERROR following the OACK, not as a plain ERROR, and only after
+  the client has proven possession of the session keys (ACK 0 or DATA 1).
+- Known limit: the OACK of a failing request carries an empty P2, so its
+  length still differs from a successful one when options were requested.
 - The kid and P1 tag are verified by the listener before fork(). Invalid
   secure requests get no reply; plain requests get a short ERROR.
 - The client gives up a handshake after waits of 1, 2, 4 and 8 times the
