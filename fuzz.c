@@ -15,7 +15,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
     if (mode == 0) {
         stftp_server_request(&hs, &tab, 1, s, out, &len);
     } else if (mode == 1) {
-        struct stftp_session cs; char v[1024];
+        struct stftp_session cs = {0}; char v[1024];
         stftp_client_request(&hs, k.kid, k.psk, 1, (const uint8_t *)"f\0octet", 8, v);
         stftp_client_finish(&hs, s, out, &len, &cs);
     } else {

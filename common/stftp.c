@@ -314,13 +314,22 @@ int stftp_client_request(struct stftp_hs *hs, const uint8_t kid[8],
     return 0;
 }
 
+static void drop_cache(struct stftp_session *s)
+{
+    if (s->cache) {
+        crypto_wipe(s->cache, (s->window ? s->window : 1) * s->stride);
+        free(s->cache);
+        s->cache = NULL;
+    }
+}
+
 static void start_session(struct stftp_session *s, const uint8_t tx[32],
                           const uint8_t rx[32])
 {
-    /* Buffers may already be reserved: leave them in place */
-    s->tx_hi = s->rx_hi = 0;
+    /* The buffer may already be reserved: leave it in place */
+    drop_cache(s);
+    s->tx_hi = s->rx_hi = s->tx_sealed = 0;
     s->err_len = 0;
-    memset(s->sent_tag, 0, sizeof s->sent_tag);
     memcpy(s->ktx, tx, 32);
     memcpy(s->krx, rx, 32);
     s->active = true;
@@ -419,35 +428,36 @@ static void record_nonce(uint8_t nonce[12], uint16_t op, uint64_t seq)
         nonce[4 + i] = n >> (8 * i);
 }
 
-/*
- * A nonce may be used again only to rebuild the identical DATA record.  A
- * different plaintext gives a different tag: such a record must not be sent,
- * nor may a block that is too old to be checked.
- */
-static int record_data_tag(struct stftp_session *s, uint64_t seq,
-                           const uint8_t tag[STFTP_TAG])
-{
-    uint8_t *slot = s->sent_tag[seq % STFTP_MAX_WINDOW];
-    uint64_t i;
+#ifdef STFTP_TEST
+unsigned long stftp_seals;
+#endif
 
-    if (seq > s->tx_hi) {
-        /* Forget the slots of any skipped blocks */
-        for (i = seq - 1; i > s->tx_hi && seq - i < STFTP_MAX_WINDOW; i--)
-            memset(s->sent_tag[i % STFTP_MAX_WINDOW], 0, STFTP_TAG);
-        memcpy(slot, tag, STFTP_TAG);
-        s->tx_hi = seq;
-        return 0;
-    }
-    if (s->tx_hi - seq >= STFTP_MAX_WINDOW)
-        return -1;
-    return crypto_verify16(slot, tag);
+/*
+ * The nonce derives from the block number on the wire, so it must never be
+ * given to the AEAD twice.  Sequences up to 63 behind the highest one are
+ * tracked; anything older counts as used.
+ */
+static bool seq_unused(const struct stftp_session *s, uint64_t seq)
+{
+    uint64_t back;
+
+    if (seq > s->tx_hi)
+        return true;
+    back = s->tx_hi - seq;
+    return back < 64 && !(s->tx_sealed >> back & 1);
 }
 
-/*
- * The nonce derives from the block number on the wire, so a retransmission
- * of the same packet produces identical bytes.  ACK records have an empty
- * plaintext and are identical by construction.
- */
+static void seq_mark(struct stftp_session *s, uint64_t seq)
+{
+    if (seq > s->tx_hi) {
+        uint64_t ahead = seq - s->tx_hi;
+
+        s->tx_sealed = ahead < 64 ? s->tx_sealed << ahead : 0;
+        s->tx_hi = seq;
+    }
+    s->tx_sealed |= (uint64_t)1 << (s->tx_hi - seq);
+}
+
 int stftp_seal(struct stftp_session *s, const void *pkt, int len,
                void *out, int outsize)
 {
@@ -461,11 +471,11 @@ int stftp_seal(struct stftp_session *s, const void *pkt, int len,
         return -1;
     op = (in[0] << 8) | in[1];
     if (op == OP_DATA || op == OP_ACK) {
-        if (seq_recover(s->tx_hi, (in[2] << 8) | in[3], &seq))
+        if (seq_recover(s->tx_hi, (in[2] << 8) | in[3], &seq) ||
+            !seq_unused(s, seq))
             return -1;
-        if (op == OP_ACK && seq > s->tx_hi)
-            s->tx_hi = seq;
-    } else if (op != OP_ERROR) {
+        seq_mark(s, seq);
+    } else if (op != OP_ERROR || s->err_len) {
         return -1;
     }
     record_nonce(nonce, op, seq);
@@ -473,10 +483,9 @@ int stftp_seal(struct stftp_session *s, const void *pkt, int len,
     crypto_aead_init_ietf(&ctx, s->ktx, nonce);
     crypto_aead_write(&ctx, o + 4, o + len, o, 4, in + 4, len - 4);
     crypto_wipe(&ctx, sizeof ctx);
-    if (op == OP_DATA && record_data_tag(s, seq, o + len)) {
-        crypto_wipe(o, len + STFTP_TAG);
-        return -1;
-    }
+#ifdef STFTP_TEST
+    stftp_seals++;
+#endif
     return len + STFTP_TAG;
 }
 
@@ -512,37 +521,81 @@ int stftp_open(struct stftp_session *s, const void *pkt, int len,
     return plen;
 }
 
+/* A sealed DATA or ACK record, kept for retransmission */
+struct record {
+    uint64_t seq;
+    int len;
+    uint8_t data[];
+};
+
+/*
+ * The sealed form of a DATA or ACK packet: the kept record if this block
+ * was sent before, else a new one.  The first record of a transfer sets the
+ * slot size: no later DATA block is longer, and all ACKs are equal.
+ */
+static const uint8_t *sealed_record(struct stftp_session *s,
+                                    const uint8_t *pkt, int len, int *n)
+{
+    unsigned int window = s->window ? s->window : 1;
+    struct record *r;
+    uint64_t seq;
+
+    if (len < 4 || seq_recover(s->tx_hi, (pkt[2] << 8) | pkt[3], &seq))
+        return NULL;
+    if (!s->cache) {
+        size_t stride = (sizeof *r + len + STFTP_TAG + 7) & ~(size_t)7;
+
+        s->cache = calloc(window, stride);
+        if (!s->cache)
+            return NULL;
+        s->stride = stride;
+        s->slot = stride - sizeof *r;
+    }
+    r = (struct record *)(s->cache + (seq % window) * s->stride);
+    if (!r->len || r->seq != seq || r->data[1] != pkt[1]) {
+        int sealed;
+
+        r->len = 0;
+        sealed = stftp_seal(s, pkt, len, r->data, s->slot);
+        if (sealed < 0)
+            return NULL;
+        r->seq = seq;
+        r->len = sealed;
+    }
+    *n = r->len;
+    return r->data;
+}
+
 int stftp_send(struct stftp_session *s, int fd, const void *pkt, int len,
                const struct sockaddr *sa, socklen_t salen)
 {
-    const void *p = pkt;
+    const uint8_t *p = pkt;
     int n = len;
 
     if (s->active) {
-        const uint8_t *in = pkt;
-        bool is_error = len >= 4 && !in[0] && in[1] == OP_ERROR;
+        if (len >= 4 && !p[0] && p[1] == OP_ERROR) {
+            if (!s->err_len) {  /* never a second distinct ERROR */
+                int plen = len, sealed;
 
-        if (is_error && s->err_len) {
-            p = s->err;         /* never a second distinct ERROR */
+                if (plen > (int)sizeof s->err - STFTP_TAG)
+                    plen = sizeof s->err - STFTP_TAG;
+                sealed = stftp_seal(s, pkt, plen, s->err, sizeof s->err);
+                if (sealed < 0)
+                    goto refused;
+                s->err_len = sealed;
+            }
+            p = s->err;
             n = s->err_len;
         } else {
-            int plen = len;
-
-            if (is_error && plen > (int)sizeof s->err - STFTP_TAG)
-                plen = sizeof s->err - STFTP_TAG;
-            if (!s->tx && stftp_reserve(s, 0))
-                return -1;
-            n = stftp_seal(s, pkt, plen, s->tx, s->cap);
-            if (n < 0) {
-                errno = EINVAL;
-                return -1;
-            }
-            p = s->tx;
-            if (is_error)
-                memcpy(s->err, s->tx, s->err_len = n);
+            p = sealed_record(s, pkt, len, &n);
+            if (!p)
+                goto refused;
         }
     }
     return sendto(fd, p, n, 0, sa, salen) == n ? len : -1;
+refused:
+    errno = EINVAL;
+    return -1;
 }
 
 /* Large enough for any ERROR, and for control packets with a tiny blksize */
@@ -551,24 +604,17 @@ int stftp_send(struct stftp_session *s, int fd, const void *pkt, int len,
 int stftp_reserve(struct stftp_session *s, size_t blksize)
 {
     size_t cap = (blksize > MIN_BLOCK ? blksize : MIN_BLOCK) + 4 + STFTP_TAG;
-    uint8_t *tx, *rx;
+    uint8_t *rx;
 
     if (cap <= s->cap)
         return 0;
-    tx = malloc(cap);
     rx = malloc(cap);
-    if (!tx || !rx) {
-        free(tx);
-        free(rx);
+    if (!rx)
         return -1;
-    }
     if (s->cap) {
-        crypto_wipe(s->tx, s->cap);
         crypto_wipe(s->rx, s->cap);
-        free(s->tx);
         free(s->rx);
     }
-    s->tx = tx;
     s->rx = rx;
     s->cap = cap;
     return 0;
@@ -576,10 +622,9 @@ int stftp_reserve(struct stftp_session *s, size_t blksize)
 
 void stftp_end(struct stftp_session *s)
 {
+    drop_cache(s);
     if (s->cap) {
-        crypto_wipe(s->tx, s->cap);
         crypto_wipe(s->rx, s->cap);
-        free(s->tx);
         free(s->rx);
     }
     crypto_wipe(s, sizeof *s);

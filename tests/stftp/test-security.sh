@@ -42,5 +42,28 @@ out=$(probe rrq ack exists)
 check "DATA retransmission is byte-identical" \
     'grep -Eq "identical_retransmits=[1-9][0-9]* different=0" <<<"$out"'
 
+# Symbolic links must not lead out of the device directory
+mkdir "$D/outside" "$D/root/sub" "$D/cli"; chmod 777 "$D/outside"
+echo TOP-SECRET > "$D/outside/secret"; chmod 644 "$D/outside/secret"
+echo inside > "$D/root/sub/in"; chmod 644 "$D/root/sub/in"
+ln -s "$D/outside/secret" "$D/root/abs"; ln -s ../outside/secret "$D/root/rel"
+ln -s "$D/outside" "$D/root/outdir"; ln -s sub/in "$D/root/inner"
+tftp() { (cd "$D/cli" && timeout 60 "$ROOT/tftp/tftp" -m binary \
+    --key-file "$D/a.key" 127.0.0.1 "$PORT" -c "$@" 2>&1); }
+for f in abs rel outdir/secret; do
+    out=$(tftp get "$f" got)
+    check "read through $f is refused" '! grep -qs TOP-SECRET "$D/cli/got"'
+    rm -f "$D/cli/got"
+done
+echo new > "$D/cli/new"
+out=$(tftp put new outdir/planted)
+check "upload through a directory link is refused" '[ ! -e "$D/outside/planted" ]'
+out=$(tftp put new abs)
+check "upload onto a link leaves its target" 'grep -q TOP-SECRET "$D/outside/secret"'
+out=$(tftp get inner got)
+check "a link inside the directory still works" 'grep -qs inside "$D/cli/got"'
+out=$(tftp put new sub/up)
+check "upload into a subdirectory works" 'grep -qs new "$D/root/sub/up"'
+
 [ $FAILED = 0 ] && echo "ALL SECURITY TESTS PASSED" || echo "SOME TESTS FAILED"
 exit $FAILED

@@ -1619,6 +1619,7 @@ noreturn static void tftp(struct tftphdr *tp, int size)
         struct tftphdr *plain = oack;
 
         rollover_val = 0;
+        sec.window = windowsize;
         if (stftp_reserve(&sec, segsize))
             exit(EX_OSERR);
         oack = sec_oack(plain ? (const uint8_t *)plain + 2 : (const uint8_t *)"",

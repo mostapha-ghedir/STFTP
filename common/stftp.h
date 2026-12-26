@@ -33,14 +33,20 @@ struct stftp_keytab {
 struct stftp_session {
     uint8_t ktx[32], krx[32];
     uint64_t tx_hi, rx_hi;      /* highest sequence numbers seen */
+    uint64_t tx_sealed;         /* bit i: sequence tx_hi - i was sealed */
     bool active;
-    uint8_t *tx, *rx;           /* per-transfer buffers, see stftp_reserve() */
+    uint8_t *rx;                /* receive buffer, see stftp_reserve() */
     size_t cap;
-    /* Tags of the last DATA records sealed, indexed by seq % window */
-    uint8_t sent_tag[STFTP_MAX_WINDOW][STFTP_TAG];
+    unsigned int window;        /* negotiated windowsize; 0 means 1 */
+    uint8_t *cache;             /* the last window of sealed records */
+    size_t slot, stride;        /* record capacity and size of a slot */
     int err_len;                /* the single ERROR packet, if sent */
     uint8_t err[600];
 };
+
+#ifdef STFTP_TEST
+extern unsigned long stftp_seals;   /* number of AEAD encryptions */
+#endif
 
 int stftp_random(void *, size_t);
 int stftp_load_keys(const char *path, struct stftp_keytab *);
@@ -66,15 +72,19 @@ stftp_server_request(struct stftp_hs *, const struct stftp_keytab *,
 int stftp_server_reply(struct stftp_hs *, const uint8_t *p2, size_t p2len,
                        char *value, struct stftp_session *);
 
-/* Record layer. Packets are in wire form (network byte order). */
+/*
+ * Record layer. Packets are in wire form (network byte order). A session
+ * must be zeroed before its first use. stftp_seal() encrypts a nonce once
+ * only; retransmissions go through stftp_send(), which keeps the records.
+ */
 int stftp_seal(struct stftp_session *, const void *, int, void *, int);
 int stftp_open(struct stftp_session *, const void *, int, void *, int);
 /* sendto() that seals if the session is active; returns len or -1 */
 int stftp_send(struct stftp_session *, int fd, const void *, int len,
                const struct sockaddr *, socklen_t);
-/* Allocate the buffers for a transfer with this blksize; 0 on success */
+/* Allocate the receive buffer for this blksize; 0 on success */
 int stftp_reserve(struct stftp_session *, size_t blksize);
-/* Wipe and free the buffers and keys */
+/* Wipe and free the buffers, kept records and keys */
 void stftp_end(struct stftp_session *);
 /*
  * Open the datagram of len bytes received into s->rx, in place, and copy it

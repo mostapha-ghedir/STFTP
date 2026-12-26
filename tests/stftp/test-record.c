@@ -1,0 +1,123 @@
+/* Retransmission, nonce and key file checks. Built with -DSTFTP_TEST. */
+#include "config.h"
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include "stftp.h"
+
+static int failed;
+static int sv[2];
+
+static void check(const char *name, int ok)
+{
+    printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+    failed |= !ok;
+}
+
+/* Send one record and return what went on the wire */
+static int wire(struct stftp_session *s, int op, unsigned int block,
+                char fill, uint8_t *out)
+{
+    uint8_t pkt[12] = { 0, op, block >> 8, block };
+    int len = op == 4 ? 4 : 12;
+
+    memset(pkt + 4, fill, 8);
+    if (stftp_send(s, sv[0], pkt, len, NULL, 0) != len)
+        return -1;
+    return recv(sv[1], out, 64, 0);
+}
+
+static void session(struct stftp_session *s, unsigned int window)
+{
+    stftp_end(s);
+    s->active = true;
+    s->window = window;
+}
+
+static void retransmission(void)
+{
+    static struct stftp_session a, b;
+    uint8_t first[4][64], again[64], plain[64];
+    unsigned int blk, i;
+    int n[4], same = 1, opened = 1, m;
+    unsigned long before = stftp_seals;
+
+    session(&a, 4);
+    session(&b, 4);
+    for (blk = 1; blk <= 70000; blk += 4) {     /* crosses the block wrap */
+        for (i = 0; i < 4; i++) {
+            n[i] = wire(&a, 3, blk + i, 'x', first[i]);
+            opened &= stftp_open(&b, first[i], n[i], plain, 64) == 12;
+        }
+        for (i = 0; i < 4; i++) {               /* the window again, twice */
+            m = wire(&a, 3, blk + i, 'x', again);
+            same &= m == n[i] && !memcmp(again, first[i], m);
+            m = wire(&a, 3, blk + i, 'x', again);
+            same &= m == n[i] && !memcmp(again, first[i], m);
+        }
+    }
+    check("DATA records open", opened);
+    check("DATA retransmissions are byte-identical", same);
+    check("one encryption per DATA block", stftp_seals - before == 70000);
+
+    m = wire(&a, 3, 70000, 'y', again);
+    check("changed buffer still sends the stored record",
+          m == n[3] && !memcmp(again, first[3], m));
+    check("block older than the window is refused",
+          wire(&a, 3, 69990, 'x', again) == -1);
+
+    /* A receiver may send ACK 1 before it ever sends ACK 0 */
+    session(&a, 4);
+    before = stftp_seals;
+    m = wire(&a, 4, 1, 0, first[0]);
+    n[0] = wire(&a, 4, 0, 0, first[1]);
+    same = m == 20 && n[0] == 20 &&
+        wire(&a, 4, 1, 0, again) == 20 && !memcmp(again, first[0], 20) &&
+        wire(&a, 4, 0, 0, again) == 20 && !memcmp(again, first[1], 20);
+    check("ACKs: late first use and stored repeats",
+          same && stftp_seals - before == 2);
+
+    before = stftp_seals;
+    m = wire(&a, 5, 1, 'e', first[0]);
+    n[0] = wire(&a, 5, 2, 'f', again);
+    check("only one ERROR per session, encrypted once",
+          m == 28 && n[0] == 28 && !memcmp(again, first[0], 28) &&
+          stftp_seals - before == 1);
+    stftp_end(&a);
+    stftp_end(&b);
+}
+
+static int load(const char *size)
+{
+    static const char path[] = "test-record.keys";
+    struct stftp_keytab t;
+    FILE *f;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600), rv;
+
+    if (fd < 0 || !(f = fdopen(fd, "w")))
+        return -2;
+    fprintf(f, "0102030405060708 %064d rw /srv %s\n", 0, size);
+    fclose(f);
+    rv = stftp_load_keys(path, &t);
+    if (!rv)
+        stftp_free_keys(&t);
+    unlink(path);
+    return rv;
+}
+
+int main(void)
+{
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv))
+        return 2;
+    retransmission();
+    check("max_size 100 accepted", !load("100"));
+    check("max_size -1 rejected", load("-1") == -1);
+    check("max_size +1 rejected", load("+1") == -1);
+    check("max_size overflow rejected", load("99999999999999999999") == -1);
+    check("max_size trailing junk rejected", load("10k") == -1);
+    puts(failed ? "SOME TESTS FAILED" : "ALL TESTS PASSED");
+    return failed;
+}

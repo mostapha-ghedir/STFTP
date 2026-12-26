@@ -136,19 +136,16 @@ int main(void) {
         int ok = 1;
 
         memset(&a, 0, sizeof a); a.active = true; b = a;
-        stftp_seal(&a, pkt, 8, w1, 64);
-        stftp_seal(&a, pkt, 8, w2, 64);
-        ok &= !memcmp(w1, w2, 24);
-        {   /* the same nonce never yields a second, different record */
+        {   /* one nonce, one encryption: identical or not */
             uint8_t other[8];
 
             memcpy(other, pkt, 8);
             other[7] ^= 1;
+            ok &= stftp_seal(&a, pkt, 8, w1, 64) == 24;
+            ok &= stftp_seal(&a, pkt, 8, w2, 64) == -1;
             ok &= stftp_seal(&a, other, 8, w2, 64) == -1;
-            ok &= stftp_seal(&a, pkt, 8, w2, 64) == 24;
-            ok &= !memcmp(w1, w2, 24);
         }
-        for (blk = 1; blk <= 70000; blk++) {
+        for (blk = 2; blk <= 70000; blk++) {
             pkt[2] = blk >> 8; pkt[3] = blk;
             ok &= stftp_seal(&a, pkt, 8, w1, 64) == 24;
             ok &= stftp_open(&b, w1, 24, out, 64) == 8;

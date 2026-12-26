@@ -518,6 +518,7 @@ int tftp_sendfile(int fd, const char *name, const char *mode)
 
     xfree(req);
 #ifdef HAVE_STFTP
+    sec.s.window = optack.window;
     if (sec.enabled && stftp_reserve(&sec.s, optack.blksize)) {
         err = EX_OSERR;
         goto abort;
@@ -713,6 +714,7 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
 
     xdelete(req);
 #ifdef HAVE_STFTP
+    sec.s.window = optack.window;
     if (sec.enabled && stftp_reserve(&sec.s, optack.blksize)) {
         err = EX_OSERR;
         goto abort;

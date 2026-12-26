@@ -98,5 +98,8 @@ cleartext request (which is empty for S-TFTP).
   secure requests get no reply; plain requests get a short ERROR.
 - The client gives up a handshake after waits of 1, 2, 4 and 8 times the
   retransmission interval.
-- File names are relative to the device directory.
+- File names are relative to the device directory. Symbolic links are
+  resolved as if that directory were the root (refused without openat2()).
+- Sealed records of the current window are kept and retransmitted as they
+  are: at most windowsize * (blksize + 20) bytes on the sending side.
 - The half-open limit is per listener process; inetd instances do not share it.
