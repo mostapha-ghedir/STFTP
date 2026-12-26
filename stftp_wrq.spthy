@@ -1,0 +1,115 @@
+theory STFTP_WRQ
+begin
+
+/* NoiseTFTP, read AND write transfers with the operation bound by the prologue.
+   Same abstractions as stftp.spthy; one DATA block per transfer. */
+
+builtins: diffie-hellman, symmetric-encryption, hashing
+
+rule Ops:      [ ] --[ OnlyOnce('ops') ]-> [ !Op('RRQ'), !Op('WRQ') ]
+restriction once: "All x #i #j. OnlyOnce(x) @ i & OnlyOnce(x) @ j ==> #i = #j"
+
+rule Provision:
+  [ Fr(~psk), Fr(~kid) ] --> [ !Key($C, $S, ~kid, ~psk), Out(~kid) ]
+
+rule Reveal_PSK:
+  [ !Key(C, S, kid, psk) ] --[ Reveal(psk) ]-> [ Out(psk) ]
+
+rule Client_Request:
+  let E  = 'g'^~ec
+      k1 = h(<psk, op, kid, E, 'k1'>)
+  in
+  [ !Op(op), !Key($C, $S, kid, psk), Fr(~ec), Fr(~name) ]
+  --[ ClientStart($C, op, ~name, psk) ]->
+  [ Client1($C, $S, op, kid, psk, ~ec, ~name),
+    Out(<op, kid, E, senc(<'p1', op, kid, E, ~name>, k1)>) ]
+
+rule Server_Reply:
+  let G   = 'g'^~es
+      k1  = h(<psk, op, kid, E, 'k1'>)
+      ss  = E^~es
+      k2  = h(<psk, op, kid, E, G, ss, 'k2'>)
+      kcs = h(<psk, op, kid, E, G, ss, 'c2s'>)
+      ksc = h(<psk, op, kid, E, G, ss, 's2c'>)
+  in
+  [ !Op(op), !Key($C, $S, kid, psk), Fr(~es),
+    In(<op, kid, E, senc(<'p1', op, kid, E, name>, k1)>) ]
+  --[ ServerRunning($S, $C, <op, kcs, ksc, name>) ]->
+  [ Server1($S, $C, op, psk, kcs, ksc, name),
+    Out(<'OACK', G, senc(<'p2', E, G>, k2)>) ]
+
+/* ---- read ---- */
+rule Client_Read_Finish:
+  let E   = 'g'^~ec
+      ss  = G^~ec
+      k2  = h(<psk, 'RRQ', kid, E, G, ss, 'k2'>)
+      kcs = h(<psk, 'RRQ', kid, E, G, ss, 'c2s'>)
+      ksc = h(<psk, 'RRQ', kid, E, G, ss, 's2c'>)
+  in
+  [ Client1($C, $S, 'RRQ', kid, psk, ~ec, name),
+    In(<'OACK', G, senc(<'p2', E, G>, k2)>) ]
+  --[ ClientCommit($C, $S, <'RRQ', kcs, ksc, name>, psk),
+      ClientRunning($C, $S, <'RRQ', kcs, ksc, name>) ]->
+  [ ClientR($C, $S, psk, ksc), Out(senc(<'ACK', '0'>, kcs)) ]
+
+rule Server_Read_Data:
+  [ Server1($S, $C, 'RRQ', psk, kcs, ksc, name), In(senc(<'ACK','0'>, kcs)), Fr(~data) ]
+  --[ ServerCommit($S, $C, <'RRQ', kcs, ksc, name>, psk), SentData(~data, psk) ]->
+  [ Out(senc(<'DATA', '1', ~data>, ksc)) ]
+
+rule Client_Read_Data:
+  [ ClientR($C, $S, psk, ksc), In(senc(<'DATA','1', data>, ksc)) ]
+  --[ Downloaded($C, data, psk) ]-> [ ]
+
+/* ---- write ---- */
+rule Client_Write_Data:
+  let E   = 'g'^~ec
+      ss  = G^~ec
+      k2  = h(<psk, 'WRQ', kid, E, G, ss, 'k2'>)
+      kcs = h(<psk, 'WRQ', kid, E, G, ss, 'c2s'>)
+      ksc = h(<psk, 'WRQ', kid, E, G, ss, 's2c'>)
+  in
+  [ Client1($C, $S, 'WRQ', kid, psk, ~ec, name),
+    In(<'OACK', G, senc(<'p2', E, G>, k2)>), Fr(~file) ]
+  --[ ClientCommit($C, $S, <'WRQ', kcs, ksc, name>, psk),
+      ClientRunning($C, $S, <'WRQ', kcs, ksc, name>),
+      Uploaded($C, ~file, psk) ]->
+  [ Out(senc(<'DATA', '1', ~file>, kcs)) ]
+
+rule Server_Store:
+  [ Server1($S, $C, 'WRQ', psk, kcs, ksc, name), In(senc(<'DATA','1', file>, kcs)) ]
+  --[ ServerCommit($S, $C, <'WRQ', kcs, ksc, name>, psk), Stored($S, file, psk) ]->
+  [ ]
+
+lemma executable_read: exists-trace
+  "Ex C d k #i. Downloaded(C, d, k) @ i & not (Ex x #r. Reveal(x) @ r)"
+
+lemma executable_write: exists-trace
+  "Ex S f k #i. Stored(S, f, k) @ i & not (Ex x #r. Reveal(x) @ r)"
+
+lemma client_authenticates_server:
+  "All C S t psk #i. ClientCommit(C, S, t, psk) @ i
+     ==> (Ex #j. ServerRunning(S, C, t) @ j & j < i)
+       | (Ex #r. Reveal(psk) @ r & r < i)"
+
+/* t contains the operation, so this also states RRQ/WRQ agreement */
+lemma server_authenticates_client_injective:
+  "All S C t psk #i. ServerCommit(S, C, t, psk) @ i
+     ==> (Ex #j. ClientRunning(C, S, t) @ j & j < i
+              & not (Ex S2 C2 #i2. ServerCommit(S2, C2, t, psk) @ i2 & not (#i2 = #i)))
+       | (Ex #r. Reveal(psk) @ r & r < i)"
+
+lemma upload_integrity:
+  "All S f psk #i. Stored(S, f, psk) @ i
+     ==> (Ex C #j. Uploaded(C, f, psk) @ j & j < i)
+       | (Ex #r. Reveal(psk) @ r & r < i)"
+
+lemma upload_forward_secrecy:
+  "All C f psk #i #k. Uploaded(C, f, psk) @ i & K(f) @ k
+     ==> Ex #r. Reveal(psk) @ r & r < i"
+
+lemma download_forward_secrecy:
+  "All d psk #i #k. SentData(d, psk) @ i & K(d) @ k
+     ==> Ex #r. Reveal(psk) @ r & r < i"
+
+end
