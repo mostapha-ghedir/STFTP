@@ -38,6 +38,17 @@
 #include <sys/filio.h>          /* Necessary for FIONBIO on Solaris */
 #endif
 
+/* The C library may lack openat2(): secure transfers call it directly */
+#if defined(HAVE_STFTP) && defined(__linux__) && defined(__has_include)
+# if __has_include(<linux/openat2.h>)
+#  include <linux/openat2.h>
+#  include <sys/syscall.h>
+#  ifdef SYS_openat2
+#   define SEC_HAVE_OPENAT2 1
+#  endif
+# endif
+#endif
+
 #if defined(HAVE_OPENAT2) && \
     defined(RESOLVE_IN_ROOT) && \
     defined(RESOLVE_NO_MAGICLINKS)
@@ -1424,6 +1435,8 @@ static void tftp_recvfile(const struct formats *, struct tftphdr *, int,
 static void sec_accept(void);
 static void sec_proven(void);
 static char *sec_confine(const char *);
+static const char *sec_rel;     /* request path below the device directory */
+static int sec_open_beneath(const char *, int);
 static int sec_check_upload(const char *, int, const struct formats *,
                             const char **);
 static void sec_recvfile(const struct formats *, struct tftphdr *, int,
@@ -2281,6 +2294,12 @@ static int validate_access(const char *filename, int mode,
     }
 
     fd = -1;
+#ifdef HAVE_STFTP
+    if (sec_required) {         /* reads only: uploads are checked apart */
+        fd = sec_open_beneath(sec_rel, omode);
+        goto open_failed;
+    }
+#endif
 #if WITH_JAIL
     {
         int parent = jail_root;
@@ -2887,6 +2906,7 @@ static char *sec_confine(const char *name)
         return NULL;
     xasprintf(&sec_path, "%s%s%s", dir,
               dir[strlen(dir) - 1] == '/' ? "" : "/", name);
+    sec_rel = sec_path + strlen(sec_path) - strlen(name);
     return sec_path;
 }
 
@@ -2913,6 +2933,63 @@ static int sec_open_dir(const char *path)
 #else
     return open(path, O_RDONLY | O_DIRECTORY);
 #endif
+}
+
+/* One path component at a time, following no symbolic link at all */
+static int sec_walk(int dir, const char *rel, int flags)
+{
+    char *path = xstrdup(rel), *p = path, *slash;
+    int fd = -1, at = dup(dir), err;
+
+    while (at >= 0 && (slash = strchr(p, '/'))) {
+        *slash = '\0';
+        if (*p) {
+            fd = openat(at, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            err = errno;
+            close(at);
+            errno = err;
+            at = fd;
+        }
+        p = slash + 1;
+    }
+    fd = at < 0 ? -1 : openat(at, p, flags | O_NOFOLLOW);
+    err = errno;
+    if (at >= 0)
+        close(at);
+    xfree(path);
+    errno = err;
+    return fd;
+}
+
+/*
+ * Open a path below the device directory. No symbolic link may lead out of
+ * it: openat2() resolves them as if it were the root; without openat2()
+ * they are refused altogether. Returns a descriptor, or -1 with errno set.
+ */
+static int sec_open_beneath(const char *rel, int flags)
+{
+    int dir = sec_open_dir(sec_dev.dir);
+    int fd = -1, err;
+
+    if (dir < 0)
+        return -1;
+    errno = ENOSYS;
+#ifdef SEC_HAVE_OPENAT2
+    {
+        struct open_how how;
+
+        memset(&how, 0, sizeof how);
+        how.flags = flags;
+        how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+        fd = syscall(SYS_openat2, dir, rel, &how, sizeof how);
+    }
+#endif
+    if (fd < 0 && errno == ENOSYS)
+        fd = sec_walk(dir, rel, flags);
+    err = errno;
+    close(dir);
+    errno = err;
+    return fd;
 }
 
 static int sec_check_upload(const char *filename, int mode,
@@ -2945,15 +3022,12 @@ static int sec_check_upload(const char *filename, int mode,
         free(list);
     }
 
-    dirpart = xstrdup(filename);
+    dirpart = xstrdup(sec_rel);
     slash = strrchr(dirpart, '/');
-    if (!slash) {
-        *errmsg = "Invalid pathname specified";
-        return EACCESS;
-    }
-    up_name = xstrdup(slash + 1);
-    slash[slash == dirpart] = '\0';
-    up_dir = sec_open_dir(dirpart);
+    up_name = xstrdup(slash ? slash + 1 : dirpart);
+    if (slash)
+        *slash = '\0';
+    up_dir = sec_open_beneath(slash ? dirpart : ".", O_PATH | O_DIRECTORY);
     xfree(dirpart);
     if (up_dir < 0)
         return -errno;
