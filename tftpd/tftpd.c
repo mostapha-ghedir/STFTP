@@ -1906,7 +1906,14 @@ static void negotiate_rollover(void)
 {
     struct daemon_protocol_option *ro = opt_requested(PO_ROLLOVER);
 
-    if (ro && ro->uint <= 1) {
+    uintmax_t max = 1;
+
+#ifdef HAVE_STFTP
+    if (sec_required)
+        max = 0;                /* records assume the block wraps to 0 */
+#endif
+
+    if (ro && ro->uint <= max) {
         rollover_val = ro->uint;
         ro->flags |= POF_ACK;
     } else {
