@@ -284,16 +284,16 @@ int stftp_b64_decode(const char *in, uint8_t *out, size_t max, size_t *len)
 
 /* --- handshake --- */
 
-#define PROLOGUE_LEN 19
+#define PROLOGUE_LEN 22
 
 static void prologue(uint8_t p[PROLOGUE_LEN], uint16_t opcode,
                      const uint8_t kid[8])
 {
-    memcpy(p, "S-TFTP/1", 8);
-    p[8] = opcode >> 8;
-    p[9] = opcode;
-    p[10] = 1;                  /* version */
-    memcpy(p + 11, kid, 8);
+    memcpy(p, "NoiseTFTP/1", 11);
+    p[11] = opcode >> 8;
+    p[12] = opcode;
+    p[13] = 1;                  /* version */
+    memcpy(p + 14, kid, 8);
 }
 
 int stftp_client_request(struct stftp_hs *hs, const uint8_t kid[8],

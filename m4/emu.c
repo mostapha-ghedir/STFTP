@@ -13,7 +13,7 @@ static uint8_t psk[32],ec[32],es[32],m1[128],m2[128],pl[64],pk[600],out[600],dat
 __attribute__((noinline)) static uint32_t paint(void){uint32_t sp;__asm__("mov %0, sp":"=r"(sp));for(uint32_t*p=&_ebss;p<(uint32_t*)(sp-32);p++)*p=0xA5A5A5A5;return sp;}
 static uint32_t used(uint32_t top){uint32_t*p=&_ebss;while(*p==0xA5A5A5A5)p++;return top-(uint32_t)p;}
 __attribute__((noinline)) static int client_side(void){
- struct stftp_hs c; struct stftp_session s={0}; size_t n; uint8_t pr[19]="S-TFTP/1";
+ struct stftp_hs c; struct stftp_session s={0}; size_t n; uint8_t pr[22]="NoiseTFTP/1";
  stftp_hs_init(&c,1,psk,pr,19); stftp_hs_write(&c,ec,(const uint8_t*)"boot.img\0octet",15,m1);
  struct stftp_hs sv; stftp_hs_init(&sv,0,psk,pr,19); if(stftp_hs_read(&sv,m1,63,pl,&n))return 1; stftp_hs_write(&sv,es,(const uint8_t*)"",0,m2);
  if(stftp_hs_read(&c,m2,48,pl,&n))return 2; stftp_hs_split(&c,s.ktx,s.krx); memcpy(s.krx,s.ktx,32); s.active=1;

@@ -27,7 +27,7 @@ class Handshake:
         assert len(psk) == 32 and len(kid) == 8
         self.psk, self.esk, self.k = psk, esk or X25519PrivateKey.generate(), None
         self.h = self.ck = H(NAME)
-        self.mix_hash(b"S-TFTP/1" + struct.pack("!HB", opcode, ver) + kid)   # prologue (19 بايت)
+        self.mix_hash(b"NoiseTFTP/1" + struct.pack("!HB", opcode, ver) + kid)   # prologue (19 بايت)
 
     def mix_hash(self, d): self.h = H(self.h + d)
     def mix_key(self, ikm): self.ck, self.k = hkdf(self.ck, ikm, 2)

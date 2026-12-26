@@ -13,7 +13,7 @@ on weak devices. Not a new protocol, not TLS over TFTP.
 ## Handshake
 Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s, client is initiator for RRQ and WRQ.
 
-Prologue = "S-TFTP/1" || opcode(2 bytes, as on the wire) || ver || kid
+Prologue = "NoiseTFTP/1" || opcode(2 bytes, as on the wire) || ver || kid
 
 ## Request
 Empty filename, mode "octet", one option "stftp". Value is unpadded base64url
