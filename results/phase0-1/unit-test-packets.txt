@@ -1,0 +1,14 @@
+PASS request_1 (140 bytes)
+PASS oack_1 (103 bytes)
+PASS ack0 (20 bytes)
+PASS ack0 opens at the server
+PASS data1 (33 bytes)
+PASS data1 opens at the client
+PASS data65537 (30 bytes)
+PASS data65537 opens across the wrap
+PASS ack65537 (20 bytes)
+PASS error1 (33 bytes)
+PASS error1 opens at the client
+PASS request_2 (140 bytes)
+PASS oack_2 (103 bytes)
+ALL TESTS PASSED

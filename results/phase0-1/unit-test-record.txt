@@ -1,0 +1,13 @@
+PASS DATA records open
+PASS DATA retransmissions are byte-identical
+PASS one encryption per DATA block
+PASS changed buffer still sends the stored record
+PASS block older than the window is refused
+PASS ACKs: late first use and stored repeats
+PASS only one ERROR per session, encrypted once
+PASS max_size 100 accepted
+PASS max_size -1 rejected
+PASS max_size +1 rejected
+PASS max_size overflow rejected
+PASS max_size trailing junk rejected
+ALL TESTS PASSED

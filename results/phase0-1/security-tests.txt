@@ -1,0 +1,45 @@
+PASS RRQ exists, silent: no error before proof
+PASS RRQ missing, silent: no error before proof
+PASS RRQ denied, silent: no error before proof
+PASS WRQ bad directory, silent: no error before proof
+PASS RRQ exists, forge: no error before proof
+PASS RRQ missing, forge: no error before proof
+PASS RRQ denied, forge: no error before proof
+PASS WRQ bad directory, forge: no error before proof
+PASS error is delivered after proof
+PASS rollover=1 is not acknowledged
+PASS rollover=0 is acknowledged
+PASS DATA retransmission is byte-identical
+PASS read through abs is refused
+PASS read through rel is refused
+PASS read through outdir/secret is refused
+PASS upload through a directory link is refused
+PASS upload onto a link leaves its target
+PASS a link inside the directory still works
+PASS upload into a subdirectory works
+PASS RRQ: OACK options decrypt
+PASS RRQ: 5000-byte file received intact over 5 blocks
+PASS WRQ: every DATA acknowledged with a valid record
+PASS WRQ: stored file equals the upload
+PASS RRQ missing file: encrypted ERROR record
+PASS damaged ACK 0 (tag) gets no answer
+PASS genuine ACK 0 afterwards still works
+PASS header with altered block number is ignored
+PASS header with altered opcode is ignored
+PASS genuine ACK 1 afterwards gets DATA 2
+PASS ACK 0 of session A replayed into session B is ignored
+PASS session B still works with its own keys
+PASS 3000 replays of one recorded request sent in 0.0 s
+PASS legitimate transfer works again within 45 s of the replay flood
+PASS Python client: interoperability and protocol abuse
+PASS killed after OACK, before any DATA: destination is the old file
+     leftover files: none
+PASS killed after DATA 1: destination is the old file
+     leftover files: ['.stftp-181e348c3bc3af7b.tmp']
+PASS killed after DATA 3: destination is the old file
+     leftover files: ['.stftp-6415e947365357e0.tmp']
+PASS killed before the final block is acknowledged: destination is the old file (or the complete new one)
+     leftover files: none
+PASS after the kills, a normal upload still completes
+PASS server killed at every stage of an upload
+ALL SECURITY TESTS PASSED
