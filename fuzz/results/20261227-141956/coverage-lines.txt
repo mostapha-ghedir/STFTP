@@ -1,0 +1,4002 @@
+/home/claude/w/STFTP/common/stftp.c:
+    1|       |#include "config.h"
+    2|       |#include <ctype.h>
+    3|       |#include <errno.h>
+    4|       |#include <fcntl.h>
+    5|       |#include <stdio.h>
+    6|       |#include <stdlib.h>
+    7|       |#include <string.h>
+    8|       |#include <unistd.h>
+    9|       |#include <sys/stat.h>
+   10|       |#ifdef __linux__
+   11|       |# include <sys/random.h>
+   12|       |#endif
+   13|       |#include <arpa/inet.h>
+   14|       |#include "stftp.h"
+   15|       |#include "crypto/monocypher.h"
+   16|       |
+   17|  7.33k|#define OP_DATA  3
+   18|  1.81k|#define OP_ACK   4
+   19|  1.80k|#define OP_ERROR 5
+   20|       |
+   21|       |void stftp_wipe(void *p, size_t n)
+   22|   638k|{
+   23|   638k|    crypto_wipe(p, n);
+   24|   638k|}
+   25|       |
+   26|       |#ifdef STFTP_TEST
+   27|       |void (*stftp_test_rng)(void *, size_t);
+   28|       |#endif
+   29|       |
+   30|       |int stftp_random(void *buf, size_t len)
+   31|    320|{
+   32|    320|    uint8_t *p = buf;
+   33|       |
+   34|    320|#ifdef STFTP_TEST
+   35|    320|    if (stftp_test_rng) {
+   36|    320|        stftp_test_rng(buf, len);
+   37|    320|        return 0;
+   38|    320|    }
+   39|      0|#endif
+   40|       |
+   41|      0|    while (len) {
+   42|      0|#ifdef __linux__
+   43|      0|        ssize_t n = getrandom(p, len, 0);
+   44|       |#else
+   45|       |        int fd = open("/dev/urandom", O_RDONLY);
+   46|       |        ssize_t n = fd < 0 ? -1 : read(fd, p, len);
+   47|       |        if (fd >= 0)
+   48|       |            close(fd);
+   49|       |#endif
+   50|      0|        if (n < 0 && errno == EINTR)
+   51|      0|            continue;
+   52|      0|        if (n <= 0)
+   53|      0|            return -1;
+   54|      0|        p += n;
+   55|      0|        len -= n;
+   56|      0|    }
+   57|      0|    return 0;
+   58|      0|}
+   59|       |
+   60|       |/* --- key files --- */
+   61|       |
+   62|       |static int unhex(const char *s, uint8_t *out, size_t len)
+   63|  1.16k|{
+   64|  1.16k|    size_t i;
+   65|       |
+   66|  1.16k|    if (strlen(s) != 2 * len)
+   67|      4|        return -1;
+   68|  47.2k|    for (i = 0; i < 2 * len; i++) {
+   69|  46.0k|        int c = tolower((unsigned char)s[i]), v;
+   70|       |
+   71|  46.0k|        if (c >= '0' && c <= '9')
+   72|  24.2k|            v = c - '0';
+   73|  21.8k|        else if (c >= 'a' && c <= 'f')
+   74|  21.8k|            v = c - 'a' + 10;
+   75|     14|        else
+   76|     14|            return -1;
+   77|  46.0k|        out[i / 2] = (i & 1) ? (out[i / 2] | v) : (v << 4);
+   78|  46.0k|    }
+   79|  1.15k|    return 0;
+   80|  1.16k|}
+   81|       |
+   82|       |static FILE *open_keyfile(const char *path)
+   83|    647|{
+   84|    647|    struct stat st;
+   85|    647|    FILE *f = fopen(path, "r");
+   86|       |
+   87|    647|    if (!f)
+   88|      0|        return NULL;
+   89|    647|    if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode) || (st.st_mode & 077)) {
+   90|      0|        fclose(f);
+   91|      0|        errno = EPERM;          /* must not be group/world accessible */
+   92|      0|        return NULL;
+   93|      0|    }
+   94|    647|    return f;
+   95|    647|}
+   96|       |
+   97|       |/* Split a line into at most max fields; '#' starts a comment */
+   98|       |static int fields(char *line, char **f, int max)
+   99|  1.24k|{
+  100|  1.24k|    int n = 0;
+  101|  1.24k|    char *tok;
+  102|       |
+  103|  1.24k|    line[strcspn(line, "#")] = '\0';
+  104|  4.21k|    for (tok = strtok(line, " \t\r\n"); tok; tok = strtok(NULL, " \t\r\n")) {
+  105|  2.97k|        if (n == max)
+  106|      4|            return max + 1;
+  107|  2.97k|        f[n++] = tok;
+  108|  2.97k|    }
+  109|  1.24k|    return n;
+  110|  1.24k|}
+  111|       |
+  112|       |static int cmp_key(const void *a, const void *b)
+  113|      0|{
+  114|      0|    return memcmp(((const struct stftp_key *)a)->kid,
+  115|      0|                  ((const struct stftp_key *)b)->kid, 8);
+  116|      0|}
+  117|       |
+  118|       |int stftp_load_keys(const char *path, struct stftp_keytab *t)
+  119|    611|{
+  120|    611|    char line[4096], *fl[5], *end;
+  121|    611|    size_t cap = 0, i;
+  122|    611|    FILE *f = open_keyfile(path);
+  123|    611|    int rv = -1;
+  124|       |
+  125|    611|    memset(t, 0, sizeof *t);
+  126|    611|    if (!f)
+  127|      0|        return -1;
+  128|  1.43k|    while (fgets(line, sizeof line, f)) {
+  129|    851|        struct stftp_key k;
+  130|    851|        int n;
+  131|       |
+  132|    851|        if (!strchr(line, '\n') && !feof(f))
+  133|      5|            goto bad;
+  134|    846|        n = fields(line, fl, 5);
+  135|    846|        if (!n)
+  136|    247|            continue;
+  137|    599|        memset(&k, 0, sizeof k);
+  138|    599|        if (n != 5 || unhex(fl[0], k.kid, 8) || unhex(fl[1], k.psk, 32))
+  139|     24|            goto bad;
+  140|    575|        k.rd = !strcmp(fl[2], "r") || !strcmp(fl[2], "rw");
+  141|    575|        k.wr = !strcmp(fl[2], "w") || !strcmp(fl[2], "rw");
+  142|    575|        if ((!k.rd && !k.wr) || fl[3][0] != '/' || !isdigit((unsigned char)fl[4][0]))
+  143|      0|            goto bad;
+  144|    575|        errno = 0;
+  145|    575|        k.max_size = strtoull(fl[4], &end, 10);
+  146|    575|        if (errno || *end)
+  147|      0|            goto bad;
+  148|    575|        if (t->count == cap) {
+  149|       |            /* Do not use realloc: it would leave key copies behind */
+  150|    575|            size_t ncap = cap ? cap * 2 : 16;
+  151|    575|            struct stftp_key *nk = calloc(ncap, sizeof *nk);
+  152|       |
+  153|    575|            if (!nk)
+  154|      0|                goto bad;
+  155|    575|            if (cap) {
+  156|      0|                memcpy(nk, t->keys, cap * sizeof *nk);
+  157|      0|                crypto_wipe(t->keys, cap * sizeof *nk);
+  158|      0|                free(t->keys);
+  159|      0|            }
+  160|    575|            t->keys = nk;
+  161|    575|            cap = ncap;
+  162|    575|        }
+  163|    575|        k.dir = strdup(fl[3]);
+  164|    575|        if (!k.dir)
+  165|      0|            goto bad;
+  166|    575|        t->keys[t->count++] = k;
+  167|    575|        crypto_wipe(&k, sizeof k);
+  168|    575|    }
+  169|    582|    if (!t->count || ferror(f))
+  170|      7|        goto bad;
+  171|    575|    qsort(t->keys, t->count, sizeof *t->keys, cmp_key);
+  172|    575|    for (i = 1; i < t->count; i++)
+  173|      0|        if (!cmp_key(&t->keys[i - 1], &t->keys[i]))
+  174|      0|            goto bad;           /* duplicate kid */
+  175|    575|    rv = 0;
+  176|    611|bad:
+  177|    611|    crypto_wipe(line, sizeof line);
+  178|    611|    fclose(f);
+  179|    611|    if (rv) {
+  180|     36|        stftp_free_keys(t);
+  181|     36|        errno = EINVAL;
+  182|     36|    }
+  183|    611|    return rv;
+  184|    575|}
+  185|       |
+  186|       |void stftp_free_keys(struct stftp_keytab *t)
+  187|  1.18k|{
+  188|  1.18k|    size_t i;
+  189|       |
+  190|  1.75k|    for (i = 0; i < t->count; i++)
+  191|    574|        free(t->keys[i].dir);
+  192|  1.18k|    if (t->keys)
+  193|    574|        crypto_wipe(t->keys, t->count * sizeof *t->keys);
+  194|  1.18k|    free(t->keys);
+  195|  1.18k|    memset(t, 0, sizeof *t);
+  196|  1.18k|}
+  197|       |
+  198|       |int stftp_load_client_key(const char *path, uint8_t kid[8], uint8_t psk[32])
+  199|     36|{
+  200|     36|    char line[512], *fl[2];
+  201|     36|    FILE *f = open_keyfile(path);
+  202|     36|    int found = 0;
+  203|       |
+  204|     36|    if (!f)
+  205|      0|        return -1;
+  206|    412|    while (fgets(line, sizeof line, f)) {
+  207|    402|        int n = fields(line, fl, 2);
+  208|       |
+  209|    402|        if (!n)
+  210|    376|            continue;
+  211|     26|        if (found++ || n != 2 || unhex(fl[0], kid, 8) || unhex(fl[1], psk, 32)) {
+  212|     26|            found = 0;
+  213|     26|            break;
+  214|     26|        }
+  215|     26|    }
+  216|     36|    crypto_wipe(line, sizeof line);
+  217|     36|    fclose(f);
+  218|     36|    if (found != 1) {
+  219|     36|        errno = EINVAL;
+  220|     36|        return -1;
+  221|     36|    }
+  222|      0|    return 0;
+  223|     36|}
+  224|       |
+  225|       |const struct stftp_key *stftp_find_key(const struct stftp_keytab *t,
+  226|       |                                       const uint8_t kid[8])
+  227|   366k|{
+  228|   366k|    size_t lo = 0, hi = t->count;
+  229|       |
+  230|   368k|    while (lo < hi) {
+  231|   366k|        size_t mid = lo + (hi - lo) / 2;
+  232|   366k|        int c = memcmp(t->keys[mid].kid, kid, 8);
+  233|       |
+  234|   366k|        if (!c)
+  235|   364k|            return &t->keys[mid];
+  236|  2.35k|        if (c < 0)
+  237|  1.79k|            lo = mid + 1;
+  238|    562|        else
+  239|    562|            hi = mid;
+  240|  2.35k|    }
+  241|  2.35k|    return NULL;
+  242|   366k|}
+  243|       |
+  244|       |/* --- unpadded base64url --- */
+  245|       |
+  246|       |static const char b64[] =
+  247|       |    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  248|       |
+  249|       |/* out needs (len * 4 + 2) / 3 + 1 bytes */
+  250|       |size_t stftp_b64_encode(const uint8_t *in, size_t len, char *out)
+  251|    945|{
+  252|    945|    uint32_t acc = 0;
+  253|    945|    int bits = 0;
+  254|    945|    size_t i, o = 0;
+  255|       |
+  256|  52.2k|    for (i = 0; i < len; i++) {
+  257|  51.2k|        acc = (acc << 8) | in[i];
+  258|  51.2k|        bits += 8;
+  259|   119k|        while (bits >= 6) {
+  260|  68.2k|            bits -= 6;
+  261|  68.2k|            out[o++] = b64[(acc >> bits) & 63];
+  262|  68.2k|        }
+  263|  51.2k|    }
+  264|    945|    if (bits)
+  265|    236|        out[o++] = b64[(acc << (6 - bits)) & 63];
+  266|    945|    out[o] = '\0';
+  267|    945|    return o;
+  268|    945|}
+  269|       |
+  270|       |int stftp_b64_decode(const char *in, uint8_t *out, size_t max, size_t *len)
+  271|   401k|{
+  272|   401k|    uint32_t acc = 0;
+  273|   401k|    int bits = 0;
+  274|   401k|    size_t o = 0;
+  275|       |
+  276|  67.4M|    for (; *in; in++) {
+  277|  67.0M|        const char *p = strchr(b64, *in);
+  278|       |
+  279|  67.0M|        if (!p)
+  280|  33.6k|            return -1;
+  281|  67.0M|        acc = (acc << 6) | (p - b64);
+  282|  67.0M|        bits += 6;
+  283|  67.0M|        if (bits >= 8) {
+  284|  50.1M|            bits -= 8;
+  285|  50.1M|            if (o >= max)
+  286|      1|                return -1;
+  287|  50.1M|            out[o++] = acc >> bits;
+  288|  50.1M|        }
+  289|  67.0M|    }
+  290|   367k|    if (bits >= 6 || (acc & ((1u << bits) - 1)))
+  291|     18|        return -1;              /* non-canonical */
+  292|   367k|    *len = o;
+  293|   367k|    return 0;
+  294|   367k|}
+  295|       |
+  296|       |/* --- handshake --- */
+  297|       |
+  298|       |#define PROLOGUE_LEN 22
+  299|       |
+  300|       |static void prologue(uint8_t p[PROLOGUE_LEN], uint16_t opcode,
+  301|       |                     const uint8_t kid[8])
+  302|   364k|{
+  303|   364k|    memcpy(p, "NoiseTFTP/1", 11);
+  304|   364k|    p[11] = opcode >> 8;
+  305|   364k|    p[12] = opcode;
+  306|   364k|    p[13] = 1;                  /* version */
+  307|   364k|    memcpy(p + 14, kid, 8);
+  308|   364k|}
+  309|       |
+  310|       |int stftp_client_request(struct stftp_hs *hs, const uint8_t kid[8],
+  311|       |                         const uint8_t psk[32], uint16_t opcode,
+  312|       |                         const uint8_t *p1, size_t p1len, char *value)
+  313|    169|{
+  314|    169|    uint8_t p[PROLOGUE_LEN], msg[9 + STFTP_MAX_P1 + 48], e[32];
+  315|       |
+  316|    169|    if (p1len > STFTP_MAX_P1 || stftp_random(e, 32))
+  317|      0|        return -1;
+  318|    169|    prologue(p, opcode, kid);
+  319|    169|    stftp_hs_init(hs, 1, psk, p, sizeof p);
+  320|    169|    msg[0] = 1;
+  321|    169|    memcpy(msg + 1, kid, 8);
+  322|    169|    stftp_hs_write(hs, e, p1, p1len, msg + 9);
+  323|    169|    crypto_wipe(e, 32);
+  324|    169|    stftp_b64_encode(msg, 9 + p1len + 48, value);
+  325|    169|    return 0;
+  326|    169|}
+  327|       |
+  328|       |static void drop_cache(struct stftp_session *s)
+  329|  1.82k|{
+  330|  1.82k|    if (s->cache) {
+  331|     64|        crypto_wipe(s->cache, (s->window ? s->window : 1) * s->stride);
+  332|     64|        free(s->cache);
+  333|     64|        s->cache = NULL;
+  334|     64|    }
+  335|  1.82k|}
+  336|       |
+  337|       |static void start_session(struct stftp_session *s, const uint8_t tx[32],
+  338|       |                          const uint8_t rx[32])
+  339|    861|{
+  340|       |    /* The buffer may already be reserved: leave it in place */
+  341|    861|    drop_cache(s);
+  342|    861|    s->tx_hi = s->rx_hi = s->tx_sealed = 0;
+  343|    861|    s->err_len = 0;
+  344|    861|    memcpy(s->ktx, tx, 32);
+  345|    861|    memcpy(s->krx, rx, 32);
+  346|    861|    s->active = true;
+  347|    861|}
+  348|       |
+  349|       |/* Works on a copy: an invalid OACK must not disturb the handshake */
+  350|       |int stftp_client_finish(const struct stftp_hs *hs0, const char *value,
+  351|       |                        uint8_t *p2, size_t *p2len, struct stftp_session *s)
+  352|    166|{
+  353|    166|    uint8_t msg[STFTP_MAX_P2 + 48], i2r[32], r2i[32];
+  354|    166|    struct stftp_hs hs = *hs0;
+  355|    166|    size_t len;
+  356|    166|    int rv = -1;
+  357|       |
+  358|    166|    if (!stftp_b64_decode(value, msg, sizeof msg, &len) &&
+  359|    166|        !stftp_hs_read(&hs, msg, len, p2, p2len)) {
+  360|    136|        stftp_hs_split(&hs, i2r, r2i);
+  361|    136|        start_session(s, i2r, r2i);
+  362|    136|        crypto_wipe(i2r, 32);
+  363|    136|        crypto_wipe(r2i, 32);
+  364|    136|        rv = 0;
+  365|    136|    }
+  366|    166|    crypto_wipe(&hs, sizeof hs);
+  367|    166|    return rv;
+  368|    166|}
+  369|       |
+  370|       |const struct stftp_key *
+  371|       |stftp_server_request(struct stftp_hs *hs, const struct stftp_keytab *t,
+  372|       |                     uint16_t opcode, const char *value,
+  373|       |                     uint8_t *p1, size_t *p1len)
+  374|   400k|{
+  375|   400k|    uint8_t p[PROLOGUE_LEN], msg[9 + STFTP_MAX_P1 + 48];
+  376|   400k|    const struct stftp_key *k;
+  377|   400k|    size_t len;
+  378|       |
+  379|   400k|    if (stftp_b64_decode(value, msg, sizeof msg, &len) ||
+  380|   400k|        len < 9 + 48 || msg[0] != 1)
+  381|  34.2k|        return NULL;
+  382|   366k|    k = stftp_find_key(t, msg + 1);
+  383|   366k|    if (!k)
+  384|  2.35k|        return NULL;
+  385|   364k|    prologue(p, opcode, k->kid);
+  386|   364k|    stftp_hs_init(hs, 0, k->psk, p, sizeof p);
+  387|   364k|    if (stftp_hs_read(hs, msg + 9, len - 9, p1, p1len))
+  388|  15.6k|        return NULL;
+  389|   348k|    return k;
+  390|   364k|}
+  391|       |
+  392|       |int stftp_server_reply(struct stftp_hs *hs, const uint8_t *p2, size_t p2len,
+  393|       |                       char *value, struct stftp_session *s)
+  394|    725|{
+  395|    725|    uint8_t msg[STFTP_MAX_P2 + 48], e[32], i2r[32], r2i[32], zero[32] = { 0 };
+  396|    725|    uint8_t dh[32];
+  397|       |
+  398|    725|    if (p2len > STFTP_MAX_P2 || stftp_random(e, 32))
+  399|      0|        return -1;
+  400|    725|    crypto_x25519(dh, e, hs->re);
+  401|    725|    if (!crypto_verify32(dh, zero))
+  402|      0|        return -1;              /* low-order client key */
+  403|    725|    crypto_wipe(dh, 32);
+  404|    725|    stftp_hs_write(hs, e, p2, p2len, msg);
+  405|    725|    stftp_b64_encode(msg, p2len + 48, value);
+  406|    725|    stftp_hs_split(hs, i2r, r2i);
+  407|    725|    start_session(s, r2i, i2r);
+  408|    725|    crypto_wipe(e, 32);
+  409|    725|    crypto_wipe(i2r, 32);
+  410|    725|    crypto_wipe(r2i, 32);
+  411|    725|    crypto_wipe(hs, sizeof *hs);
+  412|    725|    return 0;
+  413|    725|}
+  414|       |
+  415|       |/* --- record layer --- */
+  416|       |
+  417|       |/* The only value in [expected-32768, expected+32767] with these low bits */
+  418|       |static int seq_recover(uint64_t expected, uint16_t low, uint64_t *seq)
+  419|  2.36k|{
+  420|  2.36k|    int64_t v = (int64_t)(expected & ~(uint64_t)0xffff) + low;
+  421|       |
+  422|  2.36k|    if (v - (int64_t)expected > 32767)
+  423|    366|        v -= 65536;
+  424|  1.99k|    else if ((int64_t)expected - v > 32768)
+  425|     10|        v += 65536;
+  426|  2.36k|    if (v < 0 || v >= (int64_t)1 << 56)
+  427|    364|        return -1;
+  428|  1.99k|    *seq = v;
+  429|  1.99k|    return 0;
+  430|  2.36k|}
+  431|       |
+  432|       |static void record_nonce(uint8_t nonce[12], uint16_t op, uint64_t seq)
+  433|  2.44k|{
+  434|  2.44k|    uint64_t n = ((uint64_t)op << 56) | seq;
+  435|  2.44k|    int i;
+  436|       |
+  437|  2.44k|    memset(nonce, 0, 4);
+  438|  22.0k|    for (i = 0; i < 8; i++)
+  439|  19.5k|        nonce[4 + i] = n >> (8 * i);
+  440|  2.44k|}
+  441|       |
+  442|       |#ifdef STFTP_TEST
+  443|       |unsigned long stftp_seals;
+  444|       |#endif
+  445|       |
+  446|       |/*
+  447|       | * The nonce derives from the block number on the wire, so it must never be
+  448|       | * given to the AEAD twice.  Sequences up to 63 behind the highest one are
+  449|       | * tracked; anything older counts as used.
+  450|       | */
+  451|       |static bool seq_unused(const struct stftp_session *s, uint64_t seq)
+  452|    515|{
+  453|    515|    uint64_t back;
+  454|       |
+  455|    515|    if (seq > s->tx_hi)
+  456|    262|        return true;
+  457|    253|    back = s->tx_hi - seq;
+  458|    253|    return back < 64 && !(s->tx_sealed >> back & 1);
+  459|    515|}
+  460|       |
+  461|       |static void seq_mark(struct stftp_session *s, uint64_t seq)
+  462|    285|{
+  463|    285|    if (seq > s->tx_hi) {
+  464|    262|        uint64_t ahead = seq - s->tx_hi;
+  465|       |
+  466|    262|        s->tx_sealed = ahead < 64 ? s->tx_sealed << ahead : 0;
+  467|    262|        s->tx_hi = seq;
+  468|    262|    }
+  469|    285|    s->tx_sealed |= (uint64_t)1 << (s->tx_hi - seq);
+  470|    285|}
+  471|       |
+  472|       |int stftp_seal(struct stftp_session *s, const void *pkt, int len,
+  473|       |               void *out, int outsize)
+  474|    955|{
+  475|    955|    const uint8_t *in = pkt;
+  476|    955|    uint8_t *o = out, nonce[12];
+  477|    955|    crypto_aead_ctx ctx;
+  478|    955|    uint64_t seq = 0;
+  479|    955|    uint16_t op;
+  480|       |
+  481|    955|    if (!s->active || len < 4 || len + STFTP_TAG > outsize)
+  482|      0|        return -1;
+  483|    955|    op = (in[0] << 8) | in[1];
+  484|    955|    if (op == OP_DATA || op == OP_ACK) {
+  485|    537|        if (seq_recover(s->tx_hi, (in[2] << 8) | in[3], &seq) ||
+  486|    537|            !seq_unused(s, seq))
+  487|    252|            return -1;
+  488|    285|        seq_mark(s, seq);
+  489|    418|    } else if (op != OP_ERROR || s->err_len) {
+  490|      0|        return -1;
+  491|      0|    }
+  492|    703|    record_nonce(nonce, op, seq);
+  493|    703|    memcpy(o, in, 4);
+  494|    703|    crypto_aead_init_ietf(&ctx, s->ktx, nonce);
+  495|    703|    crypto_aead_write(&ctx, o + 4, o + len, o, 4, in + 4, len - 4);
+  496|    703|    crypto_wipe(&ctx, sizeof ctx);
+  497|    703|#ifdef STFTP_TEST
+  498|    703|    stftp_seals++;
+  499|    703|#endif
+  500|    703|    return len + STFTP_TAG;
+  501|    955|}
+  502|       |
+  503|       |int stftp_open(struct stftp_session *s, const void *pkt, int len,
+  504|       |               void *out, int outsize)
+  505|  2.26k|{
+  506|  2.26k|    const uint8_t *in = pkt;
+  507|  2.26k|    uint8_t *o = out, nonce[12];
+  508|  2.26k|    crypto_aead_ctx ctx;
+  509|  2.26k|    uint64_t seq = 0;
+  510|  2.26k|    uint16_t op;
+  511|  2.26k|    int plen = len - STFTP_TAG, rv;
+  512|       |
+  513|  2.26k|    if (!s->active || plen < 4 || plen > outsize)
+  514|    100|        return -1;
+  515|  2.16k|    op = (in[0] << 8) | in[1];
+  516|  2.16k|    if (op == OP_DATA || op == OP_ACK) {
+  517|  1.72k|        if (seq_recover(s->rx_hi, (in[2] << 8) | in[3], &seq))
+  518|    342|            return -1;
+  519|  1.72k|    } else if (op != OP_ERROR) {
+  520|     83|        return -1;
+  521|     83|    }
+  522|  1.74k|    record_nonce(nonce, op, seq);
+  523|  1.74k|    crypto_aead_init_ietf(&ctx, s->krx, nonce);
+  524|  1.74k|    rv = crypto_aead_read(&ctx, o + 4, in + plen, in, 4, in + 4, plen - 4);
+  525|  1.74k|    crypto_wipe(&ctx, sizeof ctx);
+  526|  1.74k|    if (rv)
+  527|    981|        return -1;
+  528|    763|    if (o != in)
+  529|    221|        memcpy(o, in, 4);
+  530|    763|    if (seq > s->rx_hi)
+  531|    539|        s->rx_hi = seq;
+  532|    763|    return plen;
+  533|  1.74k|}
+  534|       |
+  535|       |/* A sealed DATA or ACK record, kept for retransmission */
+  536|       |struct record {
+  537|       |    uint64_t seq;
+  538|       |    int len;
+  539|       |    uint8_t data[];
+  540|       |};
+  541|       |
+  542|       |/*
+  543|       | * The sealed form of a DATA or ACK packet: the kept record if this block
+  544|       | * was sent before, else a new one.  The first record of a transfer sets the
+  545|       | * slot size: no later DATA block is longer, and all ACKs are equal.
+  546|       | */
+  547|       |static const uint8_t *sealed_record(struct stftp_session *s,
+  548|       |                                    const uint8_t *pkt, int len, int *n)
+  549|     98|{
+  550|     98|    unsigned int window = s->window ? s->window : 1;
+  551|     98|    struct record *r;
+  552|     98|    uint64_t seq;
+  553|       |
+  554|     98|    if (len < 4 || seq_recover(s->tx_hi, (pkt[2] << 8) | pkt[3], &seq))
+  555|      0|        return NULL;
+  556|     98|    if (!s->cache) {
+  557|     64|        size_t stride = (sizeof *r + len + STFTP_TAG + 7) & ~(size_t)7;
+  558|       |
+  559|     64|        s->cache = calloc(window, stride);
+  560|     64|        if (!s->cache)
+  561|      0|            return NULL;
+  562|     64|        s->stride = stride;
+  563|     64|        s->slot = stride - sizeof *r;
+  564|     64|    }
+  565|     98|    r = (struct record *)(s->cache + (seq % window) * s->stride);
+  566|     98|    if (!r->len || r->seq != seq || r->data[1] != pkt[1]) {
+  567|     64|        int sealed;
+  568|       |
+  569|     64|        r->len = 0;
+  570|     64|        sealed = stftp_seal(s, pkt, len, r->data, s->slot);
+  571|     64|        if (sealed < 0)
+  572|      0|            return NULL;
+  573|     64|        r->seq = seq;
+  574|     64|        r->len = sealed;
+  575|     64|    }
+  576|     98|    *n = r->len;
+  577|     98|    return r->data;
+  578|     98|}
+  579|       |
+  580|       |int stftp_send(struct stftp_session *s, int fd, const void *pkt, int len,
+  581|       |               const struct sockaddr *sa, socklen_t salen)
+  582|    528|{
+  583|    528|    const uint8_t *p = pkt;
+  584|    528|    int n = len;
+  585|       |
+  586|    528|    if (s->active) {
+  587|    528|        if (len >= 4 && !p[0] && p[1] == OP_ERROR) {
+  588|    430|            if (!s->err_len) {  /* never a second distinct ERROR */
+  589|    365|                int plen = len, sealed;
+  590|       |
+  591|    365|                if (plen > (int)sizeof s->err - STFTP_TAG)
+  592|      0|                    plen = sizeof s->err - STFTP_TAG;
+  593|    365|                sealed = stftp_seal(s, pkt, plen, s->err, sizeof s->err);
+  594|    365|                if (sealed < 0)
+  595|      0|                    goto refused;
+  596|    365|                s->err_len = sealed;
+  597|    365|            }
+  598|    430|            p = s->err;
+  599|    430|            n = s->err_len;
+  600|    430|        } else {
+  601|     98|            p = sealed_record(s, pkt, len, &n);
+  602|     98|            if (!p)
+  603|      0|                goto refused;
+  604|     98|        }
+  605|    528|    }
+  606|    528|    return sendto(fd, p, n, 0, sa, salen) == n ? len : -1;
+  607|      0|refused:
+  608|      0|    errno = EINVAL;
+  609|      0|    return -1;
+  610|    528|}
+  611|       |
+  612|       |/* Large enough for any ERROR, and for control packets with a tiny blksize */
+  613|  1.12k|#define MIN_BLOCK 600
+  614|       |
+  615|       |int stftp_reserve(struct stftp_session *s, size_t blksize)
+  616|    574|{
+  617|    574|    size_t cap = (blksize > MIN_BLOCK ? blksize : MIN_BLOCK) + 4 + STFTP_TAG;
+  618|    574|    uint8_t *rx;
+  619|       |
+  620|    574|    if (cap <= s->cap)
+  621|      0|        return 0;
+  622|    574|    rx = malloc(cap);
+  623|    574|    if (!rx)
+  624|      0|        return -1;
+  625|    574|    if (s->cap) {
+  626|      0|        crypto_wipe(s->rx, s->cap);
+  627|      0|        free(s->rx);
+  628|      0|    }
+  629|    574|    s->rx = rx;
+  630|    574|    s->cap = cap;
+  631|    574|    return 0;
+  632|    574|}
+  633|       |
+  634|       |void stftp_end(struct stftp_session *s)
+  635|    959|{
+  636|    959|    drop_cache(s);
+  637|    959|    if (s->cap) {
+  638|    574|        crypto_wipe(s->rx, s->cap);
+  639|    574|        free(s->rx);
+  640|    574|    }
+  641|    959|    crypto_wipe(s, sizeof *s);
+  642|    959|}
+  643|       |
+  644|       |/* A truncated datagram cannot be authenticated, so it is dropped */
+  645|       |int stftp_deliver(struct stftp_session *s, int len, void *out, int outsize)
+  646|  1.80k|{
+  647|  1.80k|    int n;
+  648|       |
+  649|  1.80k|    if (len < 0 || (size_t)len > s->cap)
+  650|      0|        return -1;
+  651|  1.80k|    n = stftp_open(s, s->rx, len, s->rx, s->cap);
+  652|  1.80k|    if (n < 0)
+  653|  1.26k|        return -1;
+  654|    542|    if (n < outsize)
+  655|     40|        outsize = n;
+  656|    542|    memcpy(out, s->rx, outsize);
+  657|       |    /* Report oversized DATA as such; never overstate control packets */
+  658|    542|    return (s->rx[1] == OP_DATA && !s->rx[0]) ? n : outsize;
+  659|  1.80k|}
+
+/home/claude/w/STFTP/common/stftp-noise.c:
+    1|       |#include "config.h"
+    2|       |#include <string.h>
+    3|       |#include "stftp-noise.h"
+    4|       |#include "crypto/monocypher.h"
+    5|       |#include "crypto/blake2.h"
+    6|       |
+    7|       |void stftp_hmac(uint8_t out[32], const uint8_t key[32],
+    8|       |                const uint8_t *msg, size_t len)
+    9|  2.55M|{
+   10|  2.55M|    uint8_t pad[64], inner[32];
+   11|  2.55M|    blake2s_state st;
+   12|  2.55M|    int i;
+   13|       |
+   14|   166M|    for (i = 0; i < 64; i++)
+   15|   163M|        pad[i] = (i < 32 ? key[i] : 0) ^ 0x36;
+   16|  2.55M|    blake2s_init(&st, 32);
+   17|  2.55M|    blake2s_update(&st, pad, 64);
+   18|  2.55M|    blake2s_update(&st, msg, len);
+   19|  2.55M|    blake2s_final(&st, inner, 32);
+   20|   166M|    for (i = 0; i < 64; i++)
+   21|   163M|        pad[i] ^= 0x36 ^ 0x5c;
+   22|  2.55M|    blake2s_init(&st, 32);
+   23|  2.55M|    blake2s_update(&st, pad, 64);
+   24|  2.55M|    blake2s_update(&st, inner, 32);
+   25|  2.55M|    blake2s_final(&st, out, 32);
+   26|  2.55M|    crypto_wipe(pad, sizeof pad);
+   27|  2.55M|    crypto_wipe(inner, sizeof inner);
+   28|  2.55M|    crypto_wipe(&st, sizeof st);
+   29|  2.55M|}
+   30|       |
+   31|       |/* Noise HKDF with 2 or 3 outputs; out1 may alias ck */
+   32|       |static void hkdf(const uint8_t ck[32], const uint8_t *ikm, size_t len,
+   33|       |                 uint8_t *out1, uint8_t *out2, uint8_t *out3)
+   34|   731k|{
+   35|   731k|    uint8_t tmp[32], t[33], a[32], b[32];
+   36|       |
+   37|   731k|    stftp_hmac(tmp, ck, ikm, len);
+   38|   731k|    t[0] = 1;
+   39|   731k|    stftp_hmac(a, tmp, t, 1);
+   40|   731k|    memcpy(t, a, 32);
+   41|   731k|    t[32] = 2;
+   42|   731k|    stftp_hmac(b, tmp, t, 33);
+   43|   731k|    if (out3) {
+   44|   364k|        memcpy(t, b, 32);
+   45|   364k|        t[32] = 3;
+   46|   364k|        stftp_hmac(out3, tmp, t, 33);
+   47|   364k|    }
+   48|   731k|    memcpy(out1, a, 32);
+   49|   731k|    memcpy(out2, b, 32);
+   50|   731k|    crypto_wipe(tmp, 32);
+   51|   731k|    crypto_wipe(t, 33);
+   52|   731k|    crypto_wipe(a, 32);
+   53|   731k|    crypto_wipe(b, 32);
+   54|   731k|}
+   55|       |
+   56|       |static void mix_hash(struct stftp_hs *hs, const uint8_t *data, size_t len)
+   57|  1.44M|{
+   58|  1.44M|    blake2s_state st;
+   59|       |
+   60|  1.44M|    blake2s_init(&st, 32);
+   61|  1.44M|    blake2s_update(&st, hs->h, 32);
+   62|  1.44M|    blake2s_update(&st, data, len);
+   63|  1.44M|    blake2s_final(&st, hs->h, 32);
+   64|  1.44M|}
+   65|       |
+   66|       |static void mix_key(struct stftp_hs *hs, const uint8_t ikm[32])
+   67|   366k|{
+   68|   366k|    hkdf(hs->ck, ikm, 32, hs->ck, hs->k, NULL);
+   69|   366k|    hs->n = 0;
+   70|   366k|}
+   71|       |
+   72|       |static void mix_psk(struct stftp_hs *hs)
+   73|   364k|{
+   74|   364k|    uint8_t th[32];
+   75|       |
+   76|   364k|    hkdf(hs->ck, hs->psk, 32, hs->ck, th, hs->k);
+   77|   364k|    mix_hash(hs, th, 32);
+   78|   364k|    hs->n = 0;
+   79|   364k|    crypto_wipe(th, 32);
+   80|   364k|}
+   81|       |
+   82|       |static void nonce_of(uint8_t nonce[12], uint64_t n)
+   83|   365k|{
+   84|   365k|    int i;
+   85|       |
+   86|   365k|    memset(nonce, 0, 4);
+   87|  3.28M|    for (i = 0; i < 8; i++)
+   88|  2.92M|        nonce[4 + i] = n >> (8 * i);
+   89|   365k|}
+   90|       |
+   91|       |void stftp_hs_init(struct stftp_hs *hs, int initiator, const uint8_t psk[32],
+   92|       |                   const uint8_t *prologue, size_t prologue_len)
+   93|   364k|{
+   94|   364k|    static const char name[] = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
+   95|   364k|    blake2s_state st;
+   96|       |
+   97|   364k|    memset(hs, 0, sizeof *hs);
+   98|   364k|    hs->initiator = initiator;
+   99|   364k|    memcpy(hs->psk, psk, 32);
+  100|   364k|    blake2s_init(&st, 32);
+  101|   364k|    blake2s_update(&st, name, sizeof name - 1);
+  102|   364k|    blake2s_final(&st, hs->h, 32);
+  103|   364k|    memcpy(hs->ck, hs->h, 32);
+  104|   364k|    mix_hash(hs, prologue, prologue_len);
+  105|   364k|}
+  106|       |
+  107|       |/* A message is: e(32) | encrypted payload | tag(16) */
+  108|       |size_t stftp_hs_write(struct stftp_hs *hs, const uint8_t e_priv[32],
+  109|       |                      const uint8_t *payload, size_t plen, uint8_t *out)
+  110|    894|{
+  111|    894|    uint8_t nonce[12], dh[32];
+  112|    894|    crypto_aead_ctx ctx;
+  113|       |
+  114|    894|    if (hs->initiator)
+  115|    169|        mix_psk(hs);            /* psk0: first message only */
+  116|    894|    memcpy(hs->e_priv, e_priv, 32);
+  117|    894|    crypto_x25519_public_key(out, hs->e_priv);
+  118|    894|    mix_hash(hs, out, 32);
+  119|    894|    mix_key(hs, out);           /* required in PSK handshakes */
+  120|    894|    if (!hs->initiator) {
+  121|    725|        crypto_x25519(dh, hs->e_priv, hs->re);
+  122|    725|        mix_key(hs, dh);
+  123|    725|        crypto_wipe(dh, 32);
+  124|    725|    }
+  125|    894|    nonce_of(nonce, hs->n++);
+  126|    894|    crypto_aead_init_ietf(&ctx, hs->k, nonce);
+  127|    894|    crypto_aead_write(&ctx, out + 32, out + 32 + plen, hs->h, 32,
+  128|    894|                      payload, plen);
+  129|    894|    crypto_wipe(&ctx, sizeof ctx);
+  130|    894|    mix_hash(hs, out + 32, plen + 16);
+  131|    894|    return plen + 48;
+  132|    894|}
+  133|       |
+  134|       |int stftp_hs_read(struct stftp_hs *hs, const uint8_t *msg, size_t len,
+  135|       |                  uint8_t *payload, size_t *plen)
+  136|   364k|{
+  137|   364k|    uint8_t nonce[12], dh[32];
+  138|   364k|    crypto_aead_ctx ctx;
+  139|   364k|    size_t n;
+  140|   364k|    int rv;
+  141|       |
+  142|   364k|    if (len < 48)
+  143|      1|        return -1;
+  144|   364k|    n = len - 48;
+  145|   364k|    if (!hs->initiator)
+  146|   364k|        mix_psk(hs);
+  147|   364k|    memcpy(hs->re, msg, 32);
+  148|   364k|    mix_hash(hs, hs->re, 32);
+  149|   364k|    mix_key(hs, hs->re);
+  150|   364k|    if (hs->initiator) {
+  151|    151|        uint8_t zero[32] = { 0 };
+  152|       |
+  153|    151|        crypto_x25519(dh, hs->e_priv, hs->re);
+  154|    151|        if (!crypto_verify32(dh, zero))
+  155|      0|            return -1;
+  156|    151|        mix_key(hs, dh);
+  157|    151|        crypto_wipe(dh, 32);
+  158|    151|    }
+  159|   364k|    nonce_of(nonce, hs->n++);
+  160|   364k|    crypto_aead_init_ietf(&ctx, hs->k, nonce);
+  161|   364k|    rv = crypto_aead_read(&ctx, payload, msg + 32 + n, hs->h, 32,
+  162|   364k|                          msg + 32, n);
+  163|   364k|    crypto_wipe(&ctx, sizeof ctx);
+  164|   364k|    if (rv)
+  165|  15.6k|        return -1;
+  166|   348k|    mix_hash(hs, msg + 32, n + 16);
+  167|   348k|    *plen = n;
+  168|   348k|    return 0;
+  169|   364k|}
+  170|       |
+  171|       |void stftp_hs_split(const struct stftp_hs *hs, uint8_t i2r[32],
+  172|       |                    uint8_t r2i[32])
+  173|    861|{
+  174|    861|    hkdf(hs->ck, (const uint8_t *)"", 0, i2r, r2i, NULL);
+  175|    861|}
+
+/home/claude/w/STFTP/fuzz/build/src/tftpd/tftpd.c:
+    1|       |/*
+    2|       | * SPDX-License-Identifier: BSD-4-Clause-UC
+    3|       | *
+    4|       | * Copyright (c) 1983 Regents of the University of California.
+    5|       | * Copyright (c) 1999-2009, 2026 H. Peter Anvin
+    6|       | * Copyright (c) 2011-2014 Intel Corporation; author: H. Peter Anvin
+    7|       | * All rights reserved.
+    8|       | */
+    9|       |
+   10|       |#include "config.h"             /* Must be included first */
+   11|       |#include "cap.h"
+   12|       |#include "tftpd.h"
+   13|       |#include "path.h"
+   14|       |#include "strlist.h"
+   15|       |#include "options.h"
+   16|       |#include "common/clock.h"
+   17|       |
+   18|       |/*
+   19|       | * Trivial file transfer protocol server.
+   20|       | *
+   21|       | * This version includes many modifications by Jim Guyton <guyton@rand-unix>
+   22|       | */
+   23|       |
+   24|       |#include <signal.h>
+   25|       |#include <ctype.h>
+   26|       |#include <pwd.h>
+   27|       |#include <limits.h>
+   28|       |#include <syslog.h>
+   29|       |
+   30|       |#include "common/tftpsubs.h"
+   31|       |#include "common/tftp-io.h"
+   32|       |#include "common/tftp-xfer.h"
+   33|       |#include "common/pollset.h"
+   34|       |#include "recvfrom.h"
+   35|       |#include "remap.h"
+   36|       |
+   37|       |#ifdef HAVE_SYS_FILIO_H
+   38|       |#include <sys/filio.h>          /* Necessary for FIONBIO on Solaris */
+   39|       |#endif
+   40|       |
+   41|       |/* The C library may lack openat2(): secure transfers call it directly */
+   42|       |#if defined(HAVE_STFTP) && defined(__linux__) && defined(__has_include)
+   43|       |# if __has_include(<linux/openat2.h>)
+   44|       |#  include <linux/openat2.h>
+   45|       |#  include <sys/syscall.h>
+   46|       |#  ifdef SYS_openat2
+   47|       |#   define SEC_HAVE_OPENAT2 1
+   48|       |#  endif
+   49|       |# endif
+   50|       |#endif
+   51|       |
+   52|       |#if defined(HAVE_OPENAT2) && \
+   53|       |    defined(RESOLVE_IN_ROOT) && \
+   54|       |    defined(RESOLVE_NO_MAGICLINKS)
+   55|       |#define WITH_JAIL 1
+   56|       |struct unlink_info {
+   57|       |    int parent;                 /* file descriptor to the directory */
+   58|       |    char *filename;
+   59|       |    char dirname[];
+   60|       |};
+   61|       |static struct unlink_info *unlink_info;
+   62|       |#else
+   63|       |#define WITH_JAIL 0
+   64|       |static char *unlink_info;
+   65|       |#endif
+   66|       |
+   67|       |#ifndef O_PATH
+   68|       |#define O_PATH O_RDONLY
+   69|       |#endif
+   70|       |#ifndef O_DIRECTORY
+   71|       |#define O_DIRECTORY 0
+   72|       |#endif
+   73|       |#ifndef O_NOFOLLOW
+   74|       |#define O_NOFOLLOW 0
+   75|       |#endif
+   76|       |
+   77|       |/* Default daemon wait timeout when not running standalone */
+   78|      0|#define DEFAULT_WAITTIME	(900 * USEC_PER_SEC);
+   79|       |
+   80|       |static int peer;
+   81|       |static uintmax_t timeout    = DEF_TIMEOUT; /* Current timeout value */
+   82|       |static uintmax_t rexmtval   = DEF_TIMEOUT; /* Basic timeout value */
+   83|       |static uintmax_t maxtimeout = TIMEOUT_LIMIT * DEF_TIMEOUT;
+   84|       |static bool timeout_quit;
+   85|       |static sigjmp_buf timeoutbuf;
+   86|       |static sigjmp_buf *active_timeoutbuf = &timeoutbuf;
+   87|       |static uint16_t rollover_val = 0;
+   88|   845k|#define	PKTSIZE	(MAX_SEGSIZE + 4)
+   89|     77|#define IO_RING_MIN_BYTES (256U * 1024U)
+   90|      0|#define MAX_MAX_WINDOWSIZE	32768	/* More than this gets dangerous */
+   91|       |#ifndef MAX_WINDOWSIZE
+   92|       |# define MAX_WINDOWSIZE		MAX_MAX_WINDOWSIZE
+   93|       |#endif
+   94|       |#ifndef MAX_WINDOWBYTES
+   95|       |# define MAX_WINDOWBYTES 0
+   96|       |#endif
+   97|       |#if MAX_WINDOWSIZE < 1
+   98|       |# error MAX_WINDOWSIZE must be at least 1
+   99|       |#endif
+  100|       |static unsigned int windowsize;
+  101|       |static unsigned int segsize;
+  102|       |
+  103|       |static union sock_addr myaddr;  /* Local address */
+  104|       |static union sock_addr from;    /* Remote address */
+  105|       |static const char *from_str = "<client>";
+  106|       |enum tsize_mode {
+  107|       |    TSIZE_NAK,                  /* tsize not possible */
+  108|       |    TSIZE_READ,                 /* tsize valid read size from server */
+  109|       |    TSIZE_WRITE                 /* tsize write size from client */
+  110|       |};
+  111|       |static struct tsize {
+  112|       |    enum tsize_mode mode;
+  113|       |    off_t size;
+  114|       |} tsize;
+  115|       |
+  116|       |struct daemon_options dopt = {
+  117|       |    .log_type = LOG_SYS,
+  118|       |    .max_windowbytes = MAX_WINDOWBYTES,
+  119|       |    .map_steps = DAEMON_DEFAULT_MAP_STEPS,
+  120|       |    .waittime = -1,
+  121|       |    .service = "tftp",
+  122|       |    .user = { .name = "nobody" },
+  123|       |    .max_upload = OFF_T_MAX
+  124|       |};
+  125|       |
+  126|       |struct common_options xopt = {
+  127|       |#ifdef HAVE_IPV6
+  128|       |    .ai_fam = AF_UNSPEC,
+  129|       |#else
+  130|       |    .ai_fam = AF_INET,
+  131|       |#endif
+  132|       |    .max_windowsize = MAX_WINDOWSIZE,
+  133|       |    .blksize	    = MAX_SEGSIZE,
+  134|       |    .rexmtval       = DEF_TIMEOUT,
+  135|       |};
+  136|       |
+  137|       |#ifdef WITH_REGEX
+  138|       |static struct rule *rewrite_rules = NULL;
+  139|       |static size_t rewrite_macros(char macro, const char **output);
+  140|       |#else
+  141|       |#define rewrite_rules NULL
+  142|       |#define rewrite_macros NULL
+  143|       |#endif
+  144|       |static void rewrite_test(FILE *);
+  145|       |
+  146|       |#if WITH_JAIL
+  147|       |static int jail_root = AT_FDCWD;
+  148|       |#endif
+  149|       |
+  150|       |static char *normalize_path(char *name);
+  151|       |
+  152|       |static FILE *file;
+  153|       |
+  154|       |#ifdef HAVE_STFTP
+  155|       |#include "common/stftp.h"
+  156|       |#include "stftpd.h"
+  157|       |
+  158|       |static struct stftp_keytab sec_keys;
+  159|       |static bool sec_required;       /* --key-file given: no plain TFTP */
+  160|       |static bool sec_pending;        /* request verified, OACK not yet built */
+  161|       |static bool sec_is_write;       /* the request was a WRQ */
+  162|       |static struct stftp_session sec;
+  163|       |static struct stftp_hs sec_hs;
+  164|       |static struct stftp_key sec_dev; /* the authenticated device */
+  165|       |static uint8_t sec_p1[STFTP_MAX_P1 + 1];    /* the authenticated request */
+  166|       |static size_t sec_p1len;
+  167|       |
+  168|       |static bool sec_screen(const struct tftphdr *, int, int,
+  169|       |                       const union sock_addr *);
+  170|       |
+  171|       |static void sec_nak_pending(struct tftphdr *, int);
+  172|       |static void sec_proven(void);
+  173|       |static struct tftphdr *sec_oack(const uint8_t *, size_t, size_t *);
+  174|       |#endif
+  175|       |
+  176|       |noreturn static void run_worker(struct tftphdr *tp, int n);
+  177|       |noreturn static void tftp(struct tftphdr *tp, int n);
+  178|       |
+  179|       |static void nak(int, const char *);
+  180|       |static void timer(int);
+  181|       |static void parse_option(const char *opt, const char *val, size_t len);
+  182|       |static size_t negotiate_options(struct tftphdr **tpp);
+  183|       |static unsigned int io_ring_slots(void);
+  184|       |static bool io_is_threaded(void);
+  185|       |
+  186|       |enum protocol_option_flags {
+  187|       |    POF_NONE   = 0,
+  188|       |    POF_REFUSE = 1,             /* Option to be refused */
+  189|       |    POF_REQ    = 2,             /* Option requested */
+  190|       |    POF_ACK    = 4              /* Option to be granted */
+  191|       |};
+  192|       |
+  193|       |enum otype {
+  194|       |    POT_UINT,                   /* Unsigned integer */
+  195|       |    POT_STR,                    /* Arbitrary string */
+  196|       |};
+  197|       |
+  198|       |struct daemon_protocol_option {
+  199|       |    const char * const name;    /* Canonical name */
+  200|       |    const uint8_t nsize;	/* Size of the name string including NUL */
+  201|       |    const uint8_t otype;        /* Option type */
+  202|       |    uint16_t dsize;             /* Option data length, including NUL */
+  203|       |    enum protocol_option_flags flags;
+  204|       |    const char *client_name;    /* Pointer to name in request buffer */
+  205|       |    uintmax_t uint;             /* Numeric value */
+  206|       |    char *str;                  /* Data as string, on heap */
+  207|       |};
+  208|       |
+  209|       |#define UOPT(n) { n, sizeof(n), POT_UINT, 0, POF_NONE, NULL, 0, NULL }
+  210|       |#define SOPT(n) { n, sizeof(n), POT_STR , 0, POF_NONE, NULL, 0, NULL }
+  211|       |
+  212|       |/* Keep this in sync with enum protocol_options_enum in common/tftp.h */
+  213|       |static struct daemon_protocol_option protocol_options[PO_NUM_OPTS] = {
+  214|       |    [PO_BLKSIZE]	= UOPT("blksize"),
+  215|       |    [PO_BLKSIZE2]	= UOPT("blksize2"),
+  216|       |    [PO_COOKIE]		= SOPT("cookie"),
+  217|       |    [PO_ROLLOVER]	= UOPT("rollover"),
+  218|       |    [PO_TIMEOUT]	= UOPT("timeout"),
+  219|       |    [PO_TSIZE]		= UOPT("tsize"),
+  220|       |    [PO_UTIMEOUT]	= UOPT("utimeout"),
+  221|       |    [PO_WINDOWSIZE]	= UOPT("windowsize")
+  222|       |};
+  223|       |
+  224|       |/*
+  225|       | * Returns a pointer to the option structure if it was requested
+  226|       | * by the client and not configured to be refused.
+  227|       | */
+  228|       |static inline struct daemon_protocol_option *
+  229|       |opt_requested(enum protocol_option_enum opt)
+  230|    948|{
+  231|    948|    struct daemon_protocol_option *po = &protocol_options[opt];
+  232|       |
+  233|    948|    if ((po->flags & (POF_REQ|POF_REFUSE)) == POF_REQ)
+  234|    103|        return po;
+  235|    845|    else
+  236|    845|        return NULL;
+  237|    948|}
+  238|       |
+  239|       |static inline bool opt_granted(const struct daemon_protocol_option *po)
+  240|  1.08k|{
+  241|       |    /* The options must have been both requested and acknowledgeable */
+  242|  1.08k|    return (po->flags & (POF_ACK|POF_REQ|POF_REFUSE)) == (POF_ACK|POF_REQ);
+  243|  1.08k|}
+  244|       |
+  245|       |/* Signal handlers: just set a variable and return */
+  246|       |static volatile sig_atomic_t reload_signal = 0;
+  247|       |static volatile sig_atomic_t exit_signal = 0;
+  248|       |
+  249|       |static void handle_exit(int sig)
+  250|      1|{
+  251|      1|    exit_signal = sig;
+  252|      1|    pollset_notify_signal(sig);
+  253|      1|}
+  254|       |static void handle_reload(int sig)
+  255|      0|{
+  256|      0|    reload_signal = sig;
+  257|      0|    pollset_notify_signal(sig);
+  258|      0|}
+  259|       |
+  260|       |/* Handle timeout signal or timeout event */
+  261|       |static void timer(int sig)
+  262|    499|{
+  263|    499|    (void)sig;                  /* Suppress unused warning */
+  264|    499|    timeout <<= 1;
+  265|    499|    if (timeout >= maxtimeout || timeout_quit)
+  266|    317|        exit(0);
+  267|    182|    siglongjmp(*active_timeoutbuf, 1);
+  268|    499|}
+  269|       |
+  270|       |#ifdef WITH_REGEX
+  271|       |static struct rule *read_remap_rules(const char *rulefile)
+  272|      0|{
+  273|      0|    FILE *f;
+  274|      0|    struct rule *rulep;
+  275|       |
+  276|      0|    f = fopen(rulefile, "rt");
+  277|      0|    if (!f) {
+  278|      0|        tftpd_log(LOG_ERR, "Cannot open map file: %s: %s",
+  279|      0|                  rulefile, strerror(errno));
+  280|      0|        exit(EX_NOINPUT);
+  281|      0|    }
+  282|      0|    rulep = parserulefile(f);
+  283|      0|    fclose(f);
+  284|       |
+  285|      0|    return rulep;
+  286|      0|}
+  287|       |#endif
+  288|       |
+  289|       |/*
+  290|       | * Rules for locking files; return 0 on success, -1 on failure
+  291|       | */
+  292|       |static int lock_file(int fd, bool lock_write)
+  293|     42|{
+  294|     42|    (void)lock_write;
+  295|     42|#if defined(HAVE_FCNTL) && HAVE_DECL_F_SETLK
+  296|     42|  struct flock fl;
+  297|       |
+  298|     42|  fl.l_type   = lock_write ? F_WRLCK : F_RDLCK;
+  299|     42|  fl.l_whence = SEEK_SET;
+  300|     42|  fl.l_start  = 0;
+  301|     42|  fl.l_len    = 0;		/* Whole file */
+  302|     42|  return fcntl(fd, F_SETLK, &fl);
+  303|       |#elif defined(HAVE_FLOCK) && HAVE_DECL_LOCK_SH && HAVE_DECL_LOCK_EX
+  304|       |  return flock(fd, lock_write ? LOCK_EX|LOCK_NB : LOCK_SH|LOCK_NB);
+  305|       |#else
+  306|       |  return 0;			/* Hope & pray... */
+  307|       |#endif
+  308|     42|}
+  309|       |
+  310|       |#ifndef MSG_TRUNC
+  311|       |#define MSG_TRUNC 0
+  312|       |#endif
+  313|       |
+  314|       |static int recv_time(int s, void *rbuf, int len, unsigned int flags,
+  315|       |                     uintmax_t *timeout_us_p)
+  316|  2.48k|{
+  317|  2.48k|    int rv = tftp_recv_time(s, rbuf, len, flags, NULL, NULL, timeout_us_p);
+  318|       |
+  319|  2.48k|    if (rv < 0 && errno == ETIMEDOUT)
+  320|    499|        timer(0);               /* Should not return */
+  321|       |
+  322|  2.48k|    return rv;
+  323|  2.48k|}
+  324|       |
+  325|       |struct daemon_xfer_context {
+  326|       |    uintmax_t timeout;
+  327|       |};
+  328|       |
+  329|       |/* Send and receive on the transfer socket, sealing once a session exists */
+  330|       |static int peer_send(const void *packet, int length)
+  331|    528|{
+  332|    528|#ifdef HAVE_STFTP
+  333|    528|    return stftp_send(&sec, peer, packet, length, NULL, 0);
+  334|       |#else
+  335|       |    return send(peer, packet, length, 0);
+  336|       |#endif
+  337|    528|}
+  338|       |
+  339|       |static int peer_recv(void *packet, int length, uintmax_t *timeout_us_p)
+  340|  1.21k|{
+  341|  1.21k|#ifdef HAVE_STFTP
+  342|  1.21k|    if (sec.active) {
+  343|  1.21k|        int n;
+  344|       |
+  345|  1.21k|        if (!sec.rx && stftp_reserve(&sec, 0))
+  346|      0|            return -1;
+  347|  2.48k|        do {
+  348|  2.48k|            n = recv_time(peer, sec.rx, sec.cap, MSG_TRUNC, timeout_us_p);
+  349|  2.48k|            if (n < 0)
+  350|    177|                return n;
+  351|  2.30k|            n = stftp_deliver(&sec, n, packet, length);
+  352|  2.30k|        } while (n < 0);        /* drop unauthenticated packets */
+  353|  1.04k|        return n;
+  354|  1.21k|    }
+  355|      0|#endif
+  356|      0|    return recv_time(peer, packet, length, MSG_TRUNC, timeout_us_p);
+  357|  1.21k|}
+  358|       |
+  359|       |static int daemon_xfer_send(void *vctx, const void *packet, int length)
+  360|     98|{
+  361|     98|    (void)vctx;
+  362|     98|    return peer_send(packet, length) == length ? 0 : -1;
+  363|     98|}
+  364|       |
+  365|       |static int daemon_xfer_recv(void *vctx, void *packet, int length)
+  366|     73|{
+  367|     73|    struct daemon_xfer_context *ctx = vctx;
+  368|     73|    return peer_recv(packet, length, &ctx->timeout);
+  369|     73|}
+  370|       |
+  371|       |static void daemon_xfer_received(void *vctx, const struct tftphdr *packet,
+  372|       |                                 int length)
+  373|      7|{
+  374|      7|    (void)vctx;
+  375|      7|    (void)packet;
+  376|      7|    (void)length;
+  377|      7|}
+  378|       |
+  379|       |static void daemon_xfer_retry_enter(void *vctx, sigjmp_buf *retrybuf,
+  380|       |                                    bool restarted)
+  381|    111|{
+  382|    111|    (void)vctx;
+  383|    111|    active_timeoutbuf = retrybuf;
+  384|    111|    if (!restarted)
+  385|     77|        timeout = rexmtval;
+  386|    111|}
+  387|       |
+  388|       |static void daemon_xfer_retry_leave(void *vctx)
+  389|     77|{
+  390|     77|    (void)vctx;
+  391|     77|    active_timeoutbuf = &timeoutbuf;
+  392|     77|}
+  393|       |
+  394|       |static void daemon_xfer_wait_begin(void *vctx)
+  395|     67|{
+  396|     67|    struct daemon_xfer_context *ctx = vctx;
+  397|       |
+  398|     67|    ctx->timeout = timeout;
+  399|     67|}
+  400|       |
+  401|       |static void daemon_xfer_dally(uint16_t last_acked)
+  402|     31|{
+  403|     31|    int n, rounds = 1;
+  404|     31|    struct tftphdr hdr;
+  405|       |
+  406|     31|#ifdef HAVE_STFTP
+  407|     31|    if (sec.active)
+  408|     31|        rounds = 2;             /* keep the keys for two timeouts */
+  409|     31|#endif
+  410|     67|    while (rounds--) {
+  411|     36|        uintmax_t wait = timeout;
+  412|       |
+  413|     36|        timeout_quit = true;    /* timing out here ends the process */
+  414|     36|        n = peer_recv(&hdr, 4, &wait);
+  415|     36|        timeout_quit = false;
+  416|       |
+  417|     36|        if (n >= 4 && hdr.th_opcode == htons(DATA) &&
+  418|     36|            hdr.th_block  == htons(last_acked)) {
+  419|      0|            hdr.th_opcode = htons(ACK);
+  420|      0|            (void)peer_send(&hdr, 4);
+  421|      0|        }
+  422|     36|    }
+  423|     31|}
+  424|       |
+  425|       |static const struct tftp_xfer_ops daemon_xfer_ops = {
+  426|       |    daemon_xfer_send,
+  427|       |    daemon_xfer_recv,
+  428|       |    daemon_xfer_received,
+  429|       |    daemon_xfer_retry_enter,
+  430|       |    daemon_xfer_retry_leave,
+  431|       |    daemon_xfer_wait_begin
+  432|       |};
+  433|       |
+  434|       |static void tftpd_out_of_memory(void)
+  435|      0|{
+  436|      0|    tftpd_log(LOG_CRIT, "fatal error: %s", strerror(errno));
+  437|      0|    exit(EX_OSERR);
+  438|      0|}
+  439|       |
+  440|       |static long getenv_ulong(const char *var)
+  441|      0|{
+  442|      0|    const char *val = getenv(var);
+  443|      0|    char *ep;
+  444|      0|    unsigned long n;
+  445|       |
+  446|      0|    if (!val || !*val)
+  447|      0|        return -1;
+  448|       |
+  449|      0|    errno = 0;
+  450|      0|    n = strtoul(val, &ep, 0);
+  451|      0|    if (errno || ep == val || *ep || n > LONG_MAX)
+  452|      0|        return -1;
+  453|       |
+  454|      0|    return n;
+  455|      0|}
+  456|       |
+  457|       |static enum normalizations parse_normalize(const char *str)
+  458|      0|{
+  459|      0|    if (!str)
+  460|      0|        return NORM_PATH;
+  461|       |
+  462|      0|    switch (*str) {
+  463|      0|    case '\0':
+  464|      0|        return NORM_PATH;
+  465|       |
+  466|      0|    case 'a':
+  467|      0|        if (!strcmp(str, "all"))
+  468|      0|            return NORM_PATH;
+  469|      0|        break;
+  470|       |
+  471|      0|    case 'p':
+  472|      0|        if (!strcmp(str, "path"))
+  473|      0|            return NORM_PATH;
+  474|      0|        break;
+  475|       |
+  476|      0|    case 'n':
+  477|      0|        if (!strcmp(str, "no") || !strcmp(str, "none"))
+  478|      0|            return NORM_NONE;
+  479|      0|        break;
+  480|       |
+  481|      0|    case 'y':
+  482|      0|        if (!strcmp(str, "yes"))
+  483|      0|            return NORM_PATH;
+  484|      0|        break;
+  485|       |
+  486|      0|    case 'r':
+  487|      0|        if (!strcmp(str, "root"))
+  488|      0|            return NORM_ROOT;
+  489|      0|        break;
+  490|       |
+  491|      0|    case '/':
+  492|      0|        if (!str[1])
+  493|      0|            return NORM_ROOT;
+  494|      0|        break;
+  495|       |
+  496|      0|    default:
+  497|      0|        break;
+  498|      0|    }
+  499|       |
+  500|      0|    tftpd_log(LOG_ERR, "invalid --normalize option: %s\n", str);
+  501|      0|    exit(EX_USAGE);
+  502|      0|}
+  503|       |
+  504|       |static void parse_logformat(const char *fmt)
+  505|    575|{
+  506|    575|    if (!fmt)
+  507|    575|        return;                 /* --stdout or --stderr without argment */
+  508|       |
+  509|      0|    switch (fmt[0]) {
+  510|      0|    case '\0':
+  511|      0|        tftpd_log(LOG_ERR, "missing log format");
+  512|      0|        exit(EX_USAGE);
+  513|      0|        break;
+  514|       |
+  515|      0|    case 't':
+  516|      0|        if (!strcmp(fmt, "tag") || !strcmp(fmt, "tagged")) {
+  517|      0|            dopt.log_tagged = true;
+  518|      0|            return;
+  519|      0|        }
+  520|      0|        break;
+  521|       |
+  522|      0|    case 'h':
+  523|      0|        if (!strcmp(fmt, "human")) {
+  524|      0|            dopt.log_tagged = false;
+  525|      0|            return;
+  526|      0|        }
+  527|      0|        break;
+  528|       |
+  529|      0|    default:
+  530|      0|        break;
+  531|      0|    }
+  532|       |
+  533|      0|    tftpd_log(LOG_ERR, "invalid log format: %s", fmt);
+  534|      0|    exit(EX_USAGE);
+  535|      0|}
+  536|       |
+  537|       |enum long_only_options {
+  538|       |    OPT_VERBOSITY	= 256,
+  539|       |    OPT_SYSLOG,
+  540|       |    OPT_STDERR,
+  541|       |    OPT_STDOUT,
+  542|       |    OPT_LOGFILE,
+  543|       |    OPT_MAP_TEST,
+  544|       |    OPT_MAP_STEPS,
+  545|       |    OPT_SYSTEMD,
+  546|       |    OPT_WINDOW_BYTES,
+  547|       |    OPT_REJECT_ALL,
+  548|       |    OPT_PATH_PREFIX,
+  549|       |    OPT_NORMALIZE,
+  550|       |    OPT_VALIDATE,
+  551|       |    OPT_READONLY,
+  552|       |    OPT_MAX_UPLOAD,
+  553|       |    OPT_LOG,
+  554|       |    OPT_LOGFORMAT,
+  555|       |    OPT_KEY_FILE
+  556|       |};
+  557|       |
+  558|       |static const struct option long_options[] = {
+  559|       |#ifdef HAVE_STFTP
+  560|       |    { "key-file",    1, NULL, OPT_KEY_FILE },
+  561|       |#endif
+  562|       |    { "ipv4",        0, NULL, '4' },
+  563|       |    { "ipv6",        0, NULL, '6' },
+  564|       |    { "create",      0, NULL, 'c' },
+  565|       |    { "secure",      0, NULL, 's' },
+  566|       |    { "chroot",      0, NULL, 's' },
+  567|       |    { "jail",        0, NULL, 'j' },
+  568|       |    { "permissive",  0, NULL, 'p' },
+  569|       |    { "verbose",     0, NULL, 'v' },
+  570|       |    { "verbosity",   1, NULL, OPT_VERBOSITY },
+  571|       |    { "version",     0, NULL, 'V' },
+  572|       |    { "listen",      0, NULL, 'l' },
+  573|       |    { "foreground",  0, NULL, 'L' },
+  574|       |    { "address",     1, NULL, 'a' },
+  575|       |    { "blocksize",   1, NULL, 'B' },
+  576|       |    { "windowsize",  1, NULL, 'W' },
+  577|       |    { "window-bytes", 1, NULL, OPT_WINDOW_BYTES },
+  578|       |    { "user",        1, NULL, 'u' },
+  579|       |    { "umask",       1, NULL, 'U' },
+  580|       |    { "refuse",      1, NULL, 'r' },
+  581|       |    { "reject",      1, NULL, 'r' },
+  582|       |    { "refuse-all",  0, NULL, OPT_REJECT_ALL },
+  583|       |    { "reject-all",  0, NULL, OPT_REJECT_ALL },
+  584|       |    { "timeout",     1, NULL, 't' },
+  585|       |    { "retransmit",  1, NULL, 'T' },
+  586|       |    { "port-range",  1, NULL, 'R' },
+  587|       |    { "ports",       1, NULL, 'R' },
+  588|       |    { "service",     1, NULL, 'S' },
+  589|       |    { "path-prefix", 1, NULL, OPT_PATH_PREFIX },
+  590|       |    { "port",        1, NULL, 'S' },
+  591|       |    { "map-file",    1, NULL, 'm' },
+  592|       |    { "map-steps",   1, NULL, OPT_MAP_STEPS },
+  593|       |    { "pidfile",     1, NULL, 'P' },
+  594|       |    { "syslog",      0, NULL, OPT_SYSLOG },
+  595|       |    { "stderr",      2, NULL, OPT_STDERR },
+  596|       |    { "stdout",      2, NULL, OPT_STDOUT },
+  597|       |    { "logfile",     1, NULL, OPT_LOGFILE },
+  598|       |    { "logformat",   1, NULL, OPT_LOGFORMAT },
+  599|       |    { "map-test",    1, NULL, OPT_MAP_TEST },
+  600|       |    { "systemd",     0, NULL, OPT_SYSTEMD },
+  601|       |    { "normalize",   2, NULL, OPT_NORMALIZE },
+  602|       |    { "validate",    0, NULL, OPT_VALIDATE },
+  603|       |    { "ro",          0, NULL, OPT_READONLY },
+  604|       |    { "read-only",   0, NULL, OPT_READONLY },
+  605|       |    { "max-upload",  1, NULL, OPT_MAX_UPLOAD },
+  606|       |    { "max-size",    1, NULL, OPT_MAX_UPLOAD },
+  607|       |    { NULL, 0, NULL, 0 }
+  608|       |};
+  609|       |static const char short_options[] = "46csjpvVlLa:B:W:u:U:r:t:T:R:S:m:P:";
+  610|       |
+  611|       |static struct pollset *listen_set;
+  612|       |
+  613|       |static void close_listen_set(void)
+  614|  1.14k|{
+  615|  1.14k|    if (listen_set)
+  616|    575|        pollset_close(&listen_set);
+  617|  1.14k|}
+  618|       |
+  619|       |static bool is_directory(const char *path)
+  620|      0|{
+  621|      0|    struct stat st;
+  622|      0|    if (stat(path, &st) < 0)
+  623|      0|        return false;
+  624|      0|    if (!S_ISDIR(st.st_mode)) {
+  625|      0|        errno = ENOTDIR;
+  626|      0|        return false;
+  627|      0|    }
+  628|      0|    return true;
+  629|      0|}
+  630|       |
+  631|       |/*
+  632|       | * Abort after a privilege-dropping set*id(); if errno is EPERM, then
+  633|       | * assume the process is already restricted.
+  634|       | */
+  635|       |static int check_drop(int v)
+  636|  1.14k|{
+  637|  1.14k|    if (!v || errno == EPERM)
+  638|  1.14k|        return v;
+  639|       |
+  640|      0|    tftpd_log(LOG_CRIT, "cannot drop provileges: %s", strerror(errno));
+  641|      0|    exit(EX_OSERR);
+  642|  1.14k|}
+  643|       |
+  644|       |int main(int argc, char **argv)
+  645|    575|{
+  646|    575|    struct tftphdr *tp;
+  647|    575|    uint16_t th_opcode;
+  648|    575|    int n;
+  649|    575|    int fd = -1;
+  650|    575|    pid_t pid;
+  651|    575|    int c;
+  652|    575|    char *ep;
+  653|    575|    bool patherr;
+  654|    575|    pollset_cursor cursor;
+  655|    575|    int nullfd;
+  656|    575|    uintmax_t v;
+  657|       |
+  658|    575|    set_progname(argv[0]);
+  659|    575|    tftpd_initlog();
+  660|    575|    out_of_memory = tftpd_out_of_memory;
+  661|       |
+  662|    575|    capset_none();
+  663|       |
+  664|    575|#ifdef HAVE_LOCALE_H
+  665|    575|    setlocale(LC_CTYPE, "");     /* For to(w)(lower|upper)() */
+  666|    575|#endif
+  667|       |
+  668|       |    /* Randomness is used for port (transfer ID) assignment */
+  669|    575|    random_init();
+  670|       |
+  671|       |    /* Initialize the list and pollset of listen addresses */
+  672|    575|    listen_set = pollset_new();
+  673|    575|    atexit(close_listen_set);
+  674|       |
+  675|    575|    strlist_init(&dopt.listen_addrs);
+  676|       |
+  677|       |    /*
+  678|       |     * This creates a /dev/null file descriptor, and backfills any
+  679|       |     * standard file descriptors left unopened with that descriptor.
+  680|       |     */
+  681|    575|    nullfd = get_nullfd();
+  682|    575|    if (nullfd < 0) {
+  683|      0|        tftpd_log(LOG_ERR, "opening %s failed: %s",
+  684|      0|                  _PATH_DEVNULL, strerror(errno));
+  685|      0|        exit(EX_OSFILE);
+  686|      0|    }
+  687|       |
+  688|  4.60k|    while ((c = getopt_long(argc, argv, short_options, long_options, NULL))
+  689|  4.60k|           != -1)
+  690|  4.02k|        switch (c) {
+  691|      0|        case '4':
+  692|      0|            xopt.ai_fam = AF_INET;
+  693|      0|            break;
+  694|      0|#ifdef HAVE_IPV6
+  695|      0|        case '6':
+  696|      0|            xopt.ai_fam = AF_INET6;
+  697|      0|            break;
+  698|      0|#endif
+  699|    575|        case 'c':
+  700|    575|            dopt.cancreate = true;
+  701|    575|            break;
+  702|      0|        case 's':
+  703|      0|            dopt.secure = true;
+  704|      0|            break;
+  705|      0|        case 'j':
+  706|       |#if WITH_JAIL
+  707|       |            dopt.jail = true;
+  708|       |#else
+  709|      0|            tftpd_log(LOG_ERR, "--jail not supported by this OS or build");
+  710|      0|            exit(EX_USAGE);
+  711|      0|#endif
+  712|      0|            break;
+  713|    575|        case 'p':
+  714|    575|            dopt.unixperms = true;
+  715|    575|            break;
+  716|      0|        case 'l':
+  717|      0|            dopt.standalone = true;
+  718|      0|            break;
+  719|    575|        case 'L':
+  720|    575|            dopt.standalone = true;
+  721|    575|            dopt.nodaemon = true;
+  722|    575|            break;
+  723|    575|        case 'a':
+  724|    575|            dopt.standalone = true;
+  725|    575|            strlist_add(&dopt.listen_addrs, optarg);
+  726|    575|            break;
+  727|      0|        case 't':
+  728|      0|            v = parse_uint(optarg, 0, TYPE_MAX(intmax_t)/USEC_PER_SEC);
+  729|      0|            if (v != BAD_NUM)
+  730|      0|                dopt.waittime = v * USEC_PER_SEC;
+  731|      0|            break;
+  732|      0|        case 'S':
+  733|      0|            if (!optarg || !*optarg) {
+  734|      0|                tftpd_log(LOG_ERR, "Missing service name");
+  735|      0|                exit(EX_USAGE);
+  736|      0|            }
+  737|      0|            dopt.service = optarg;
+  738|      0|            break;
+  739|      0|        case 'B':
+  740|      0|            if (!parse_blocksize_arg(optarg, SEGSIZE)) {
+  741|      0|                tftpd_log(LOG_ERR,
+  742|      0|                          "Bad maximum block size argument: %s", optarg);
+  743|      0|                exit(EX_USAGE);
+  744|      0|            }
+  745|      0|            break;
+  746|      0|        case 'W':
+  747|      0|            v = parse_uint(optarg, 0, MAX_MAX_WINDOWSIZE);
+  748|      0|            if (v == BAD_NUM) {
+  749|      0|                tftpd_log(LOG_ERR,
+  750|      0|                          "Invalid maximum windowsize value (1-%d): %s\n",
+  751|      0|                          MAX_MAX_WINDOWSIZE, optarg);
+  752|      0|                exit(EX_USAGE);
+  753|      0|            }
+  754|      0|            if (!v)
+  755|      0|                v = 1;
+  756|      0|            xopt.max_windowsize = v;
+  757|      0|            break;
+  758|      0|        case OPT_WINDOW_BYTES:
+  759|      0|            v = parse_uint(optarg, 0, OFF_T_MAX);
+  760|      0|            if (v == BAD_NUM) {
+  761|      0|                tftpd_log(LOG_ERR, "Bad window-bytes value: %s", optarg);
+  762|      0|                exit(EX_USAGE);
+  763|      0|            }
+  764|      0|            dopt.max_windowbytes = v;
+  765|      0|            break;
+  766|      0|        case 'T':
+  767|      0|            v = parse_uint(optarg, MIN_TIMEOUT, MAX_TIMEOUT);
+  768|      0|            if (v == BAD_NUM) {
+  769|      0|                tftpd_log(LOG_ERR, "Bad timeout value: %s", optarg);
+  770|      0|                exit(EX_USAGE);
+  771|      0|            }
+  772|      0|            xopt.rexmtval = v;
+  773|      0|            break;
+  774|      0|        case 'R':
+  775|      0|            if (sscanf(optarg, "%u:%u",
+  776|      0|                       &xopt.portrange_from,
+  777|      0|                       &xopt.portrange_to) != 2 ||
+  778|      0|                !xopt.portrange_from ||
+  779|      0|                xopt.portrange_from > xopt.portrange_to ||
+  780|      0|                xopt.portrange_to >= 65535) {
+  781|      0|                tftpd_log(LOG_ERR, "Bad port range: %s", optarg);
+  782|      0|                exit(EX_USAGE);
+  783|      0|            }
+  784|      0|            break;
+  785|    575|        case 'u':
+  786|    575|            dopt.user.name = optarg;
+  787|    575|            break;
+  788|      0|        case 'U':
+  789|      0|            errno = 0;
+  790|      0|            dopt.my_umask = strtoul(optarg, &ep, 8); /* Octal!! */
+  791|      0|            if (errno || ep == optarg || *ep) {
+  792|      0|                tftpd_log(LOG_ERR, "Invalid umask: %s", optarg);
+  793|      0|                exit(EX_USAGE);
+  794|      0|            }
+  795|      0|            dopt.spec_umask = true;
+  796|      0|            break;
+  797|      0|        case 'r':
+  798|      0|        {
+  799|      0|            struct daemon_protocol_option *po;
+  800|      0|            ARRAY_FOREACH(po, protocol_options) {
+  801|      0|                if (ascii_strcaseeq(optarg, po->name)) {
+  802|      0|                    po->flags |= POF_REFUSE;
+  803|      0|                    goto done_refuse;
+  804|      0|                }
+  805|      0|            }
+  806|      0|            tftpd_log(LOG_ERR, "Unknown option: %s", optarg);
+  807|      0|            exit(EX_USAGE);
+  808|      0|        done_refuse:
+  809|      0|            break;
+  810|      0|        }
+  811|      0|        case OPT_REJECT_ALL:
+  812|      0|            dopt.reject_all_options = true;
+  813|      0|            break;
+  814|      0|        case 'm':
+  815|      0|#ifdef WITH_REGEX
+  816|      0|            if (dopt.rewrite_file) {
+  817|      0|                tftpd_log(LOG_ERR, "Multiple -m options");
+  818|      0|                exit(EX_USAGE);
+  819|      0|            }
+  820|      0|            dopt.rewrite_file = optarg;
+  821|       |#else
+  822|       |            tftpd_log(LOG_ERR, "--map-file not supported by this build");
+  823|       |            exit(EX_USAGE);
+  824|       |#endif
+  825|      0|            break;
+  826|      0|        case OPT_MAP_STEPS:
+  827|      0|            v = parse_uint(optarg, 1, INT_MAX);
+  828|      0|            if (v == BAD_NUM) {
+  829|      0|                tftpd_log(LOG_ERR, "Bad --map-steps option: %s", optarg);
+  830|      0|                exit(EX_USAGE);
+  831|      0|            }
+  832|      0|            dopt.map_steps = v;
+  833|      0|            break;
+  834|      0|        case OPT_MAP_TEST:
+  835|      0|            dopt.map_test_file = optarg;
+  836|      0|            dopt.log_type = LOG_STDERR;
+  837|      0|            dopt.log_tagged = false;
+  838|      0|            break;
+  839|      0|        case 'v':
+  840|      0|            dopt.verbosity++;
+  841|      0|            break;
+  842|      0|        case OPT_VERBOSITY:
+  843|      0|            dopt.verbosity = parse_uint(optarg, 0, INT_MAX);
+  844|      0|            break;
+  845|      0|        case OPT_SYSLOG:
+  846|      0|            dopt.log_type = LOG_SYS;
+  847|      0|            break;
+  848|    575|        case OPT_STDERR:
+  849|    575|            dopt.log_type = LOG_STDERR;
+  850|    575|            parse_logformat(optarg);
+  851|    575|            break;
+  852|      0|        case OPT_STDOUT:
+  853|      0|            dopt.log_type = LOG_STDOUT;
+  854|      0|            parse_logformat(optarg);
+  855|      0|            break;
+  856|      0|        case OPT_LOGFORMAT:
+  857|      0|            parse_logformat(optarg);
+  858|      0|            break;
+  859|      0|#ifdef HAVE_STFTP
+  860|    575|        case OPT_KEY_FILE:
+  861|       |            /* Loaded here: before any chdir, chroot or privilege drop */
+  862|    575|            stftp_free_keys(&sec_keys);
+  863|    575|            if (stftp_load_keys(optarg, &sec_keys) ||
+  864|    575|                stftpd_slots_init(sec_keys.count)) {
+  865|      0|                tftpd_log(LOG_ERR, "cannot load key file %s: %s",
+  866|      0|                          optarg, strerror(errno));
+  867|      0|                exit(EX_NOINPUT);
+  868|      0|            }
+  869|    575|            sec_required = true;
+  870|    575|            break;
+  871|      0|#endif
+  872|      0|        case OPT_LOGFILE:
+  873|      0|            if (!*optarg) {
+  874|      0|                tftpd_log(LOG_ERR, "Missing log file name");
+  875|      0|                exit(EX_USAGE);
+  876|      0|            }
+  877|      0|            dopt.log_type = LOG_FILE;
+  878|      0|            dopt.logfile = optarg;
+  879|      0|            break;
+  880|      0|        case OPT_SYSTEMD:
+  881|      0|            dopt.nodaemon = true;
+  882|      0|            dopt.systemd = true;
+  883|      0|            break;
+  884|      0|        case OPT_PATH_PREFIX:
+  885|      0|            dopt.path_prefix = *optarg ? optarg : NULL;
+  886|      0|            break;
+  887|      0|        case 'V':
+  888|      0|            print_configuration(stdout);
+  889|      0|            exit(0);
+  890|      0|            break;
+  891|      0|        case 'P':
+  892|      0|            dopt.pidfile = optarg;
+  893|      0|            break;
+  894|      0|        case OPT_NORMALIZE:
+  895|      0|            dopt.normalize = parse_normalize(optarg);
+  896|      0|            break;
+  897|      0|        case OPT_VALIDATE:
+  898|      0|            dopt.validate = true;
+  899|      0|            break;
+  900|      0|        case OPT_READONLY:
+  901|      0|            dopt.readonly = true;
+  902|      0|            break;
+  903|      0|        case OPT_MAX_UPLOAD:
+  904|      0|            v = parse_uint(optarg, 0, OFF_T_MAX);
+  905|      0|            if (v == BAD_NUM) {
+  906|      0|                tftpd_log(LOG_ERR, "Invalid maximum upload size: %s",
+  907|      0|                          optarg);
+  908|      0|                exit(EX_USAGE);
+  909|      0|            }
+  910|      0|            dopt.max_upload = v;
+  911|      0|            break;
+  912|      0|        default:
+  913|      0|            tftpd_log(LOG_ERR, "Unknown option: '%c'", optopt);
+  914|      0|            break;
+  915|  4.02k|        }
+  916|       |
+  917|    575|    rexmtval = timeout = xopt.rexmtval;
+  918|    575|    maxtimeout = rexmtval * TIMEOUT_LIMIT;
+  919|       |
+  920|       |    /* Always validate when --secure or --jail are not used */
+  921|    575|    if (!dopt.secure && !dopt.jail)
+  922|    575|        dopt.validate = true;
+  923|       |
+  924|       |    /* If max_upload == 0, the server is readonly */
+  925|    575|    if (!dopt.max_upload)
+  926|      0|        dopt.readonly = true;
+  927|       |
+  928|    575|    tftpd_openlog();
+  929|       |
+  930|    575|#ifdef WITH_REGEX
+  931|    575|    if (dopt.rewrite_file)
+  932|      0|        rewrite_rules = read_remap_rules(dopt.rewrite_file);
+  933|    575|#endif
+  934|       |
+  935|    575|    if (dopt.map_test_file) {
+  936|      0|        FILE *tf;
+  937|       |
+  938|      0|        capset_drop_all();
+  939|       |
+  940|      0|        tf = fopen(dopt.map_test_file, "r");
+  941|      0|        if (!tf) {
+  942|      0|            tftpd_log(LOG_ERR, "%s: cannot open map test file: %s",
+  943|      0|                      dopt.map_test_file, strerror(errno));
+  944|      0|            exit(EX_NOINPUT);
+  945|      0|        }
+  946|      0|        rewrite_test(tf);
+  947|      0|        fclose(tf);
+  948|      0|        exit(0);
+  949|      0|    }
+  950|       |
+  951|    575|    if (dopt.path_prefix) {
+  952|      0|        if (!is_directory(dopt.path_prefix)) {
+  953|      0|            tftpd_log(LOG_ERR, "%s: invalid path prefix: %s",
+  954|      0|                      dopt.path_prefix, strerror(errno));
+  955|      0|            exit(EX_DATAERR);
+  956|      0|        }
+  957|      0|    }
+  958|       |
+  959|       |    /*
+  960|       |     * The user to run as
+  961|       |     */
+  962|    575|    dopt.user.pw = getpwnam(dopt.user.name);
+  963|    575|    if (!dopt.user.pw) {
+  964|      0|        tftpd_log(LOG_ERR, "no user %s: %s", dopt.user.name, strerror(errno));
+  965|      0|        exit(EX_NOUSER);
+  966|      0|    }
+  967|       |
+  968|       |    /*
+  969|       |     * Set up the supplementary group list as early as possible.
+  970|       |     */
+  971|    575|    capset_before_initgroups();
+  972|       |
+  973|    575|#if defined(HAVE_INITGROUPS)
+  974|    575|    if (initgroups(dopt.user.name, dopt.user.pw->pw_gid) && errno != EPERM) {
+  975|      0|        tftpd_log(LOG_CRIT, "cannot set group list for user %s",
+  976|      0|                  dopt.user.name);
+  977|      0|        exit(EX_OSERR);
+  978|      0|    }
+  979|       |#elif defined(HAVE_SETGROUPS)
+  980|       |    /* If we can't get the supplementary group list, at least clear it */
+  981|       |    if (setgroups(0, NULL) && errno != EPERM) {
+  982|       |	tftpd_log(LOG_CRIT, "cannot clear group list for user %s",
+  983|       |                  dopt.user.name);
+  984|       |        exit(EX_OSERR);
+  985|       |    }
+  986|       |#endif
+  987|       |
+  988|    575|    capset_after_initgroups();
+  989|       |
+  990|    575|    dopt.dirs = xmalloc((argc - optind + 1) * sizeof(char *));
+  991|    575|    patherr = false;
+  992|  1.15k|    for (dopt.ndirs = 0; optind != argc; optind++) {
+  993|    575|        const char *path = argv[optind];
+  994|    575|        const char * const *pathlist = parse_path(path, dopt.validate);
+  995|    575|        if (!pathlist) {
+  996|      0|            tftpd_log(LOG_ERR, "invalid directory path: %s", path);
+  997|      0|            patherr = true;
+  998|    575|        } else if (!pathlist[0] && !dopt.path_prefix) {
+  999|      0|            tftpd_log(LOG_ERR, "/ as directory path requires --path-prefix");
+ 1000|      0|            patherr = true;
+ 1001|      0|        }
+ 1002|    575|        dopt.dirs[dopt.ndirs++] = pathlist;
+ 1003|    575|    }
+ 1004|    575|    dopt.dirs[dopt.ndirs] = NULL;
+ 1005|       |
+ 1006|    575|    if (patherr)
+ 1007|      0|        exit(EX_DATAERR);
+ 1008|       |
+ 1009|    575|    if (!dopt.ndirs) {
+ 1010|      0|        tftpd_log(LOG_ERR, "directory list not specified");
+ 1011|      0|        exit(EX_USAGE);
+ 1012|      0|    }
+ 1013|       |
+ 1014|    575|    if (dopt.secure && dopt.jail) {
+ 1015|      0|        tftpd_log(LOG_ERR, "--chroot and --jail are mutually exclusive");
+ 1016|      0|        exit(EX_USAGE);
+ 1017|      0|    }
+ 1018|       |
+ 1019|    575|    if (dopt.secure || dopt.jail) {
+ 1020|      0|        if (dopt.ndirs != 1) {
+ 1021|      0|            tftpd_log(LOG_ERR, "--chroot or --jail require exactly one directory");
+ 1022|      0|            exit(EX_USAGE);
+ 1023|      0|        }
+ 1024|       |
+ 1025|      0|        char *securepath = build_path(dopt.path_prefix, dopt.dirs[0]);
+ 1026|      0|        if (dopt.secure) {
+ 1027|      0|            if (chdir(securepath)) {
+ 1028|      0|                tftpd_log(LOG_ERR, "%s: %s", securepath, strerror(errno));
+ 1029|      0|                exit(EX_NOINPUT);
+ 1030|      0|            }
+ 1031|      0|        } else
+ 1032|       |#if WITH_JAIL
+ 1033|       |        if (dopt.jail) {
+ 1034|       |            /* This uses openat2() partly as a test */
+ 1035|       |            static const struct open_how how = {
+ 1036|       |                .flags   = O_PATH | O_DIRECTORY,
+ 1037|       |                .resolve = RESOLVE_NO_MAGICLINKS
+ 1038|       |            };
+ 1039|       |            jail_root = openat2(AT_FDCWD, securepath, &how, sizeof how);
+ 1040|       |            if (jail_root < 0) {
+ 1041|       |                if (errno == ENOSYS || errno == EINVAL) {
+ 1042|       |                    tftpd_log(LOG_ERR, "--jail not supported on this system");
+ 1043|       |                    exit(EX_OSERR);
+ 1044|       |                } else {
+ 1045|       |                    tftpd_log(LOG_ERR, "%s: %s", securepath, strerror(errno));
+ 1046|       |                    exit(EX_NOINPUT);
+ 1047|       |                }
+ 1048|       |            }
+ 1049|       |        } else
+ 1050|       |#endif
+ 1051|      0|            exit(EX_SOFTWARE);  /* Should never happen */
+ 1052|       |
+ 1053|      0|        free(securepath);
+ 1054|      0|    }
+ 1055|       |
+ 1056|    575|    if (dopt.pidfile && !dopt.standalone) {
+ 1057|      0|        tftpd_log(LOG_WARNING, "not in standalone mode, ignoring pid file");
+ 1058|      0|        dopt.pidfile = NULL;
+ 1059|      0|    }
+ 1060|       |
+ 1061|       |    /*
+ 1062|       |     * If no wait time is specified, set it to infinite if
+ 1063|       |     * standalone, otherwise to DEFAULT_WAITTIME.
+ 1064|       |     *
+ 1065|       |     * If a wait time of 0 is specified, set it to infinite.
+ 1066|       |     */
+ 1067|    575|    if (dopt.waittime <= 0) {
+ 1068|    575|        if (!dopt.waittime || dopt.standalone)
+ 1069|    575|            dopt.waittime = -1;
+ 1070|      0|        else
+ 1071|      0|            dopt.waittime = DEFAULT_WAITTIME;
+ 1072|    575|    }
+ 1073|       |
+ 1074|       |    /*
+ 1075|       |     * If we're running standalone, open the listening sockets,
+ 1076|       |     * daemonize the process and add a pid file if requested.
+ 1077|       |     */
+ 1078|    575|    if (dopt.standalone || dopt.systemd) {
+ 1079|    575|        struct liststr *ls;
+ 1080|       |
+ 1081|    575|        if (dopt.systemd) {
+ 1082|      0|            int startfd = 3;    /* Fixed by systemd protocol */
+ 1083|      0|            long nfds = getenv_ulong("LISTEN_FDS");
+ 1084|      0|            long listen_pid = getenv_ulong("LISTEN_PID");
+ 1085|       |
+ 1086|      0|            if (dopt.standalone) {
+ 1087|      0|                tftpd_log(LOG_ERR, "--systemd is mutually exclusive with the --address, --standalone and --foreground options");
+ 1088|      0|                exit(EX_USAGE);
+ 1089|      0|            }
+ 1090|       |
+ 1091|      0|            if (listen_pid == getpid() && nfds > 0
+ 1092|      0|                && nfds <= INT_MAX-startfd) {
+ 1093|      0|                while (nfds--)
+ 1094|      0|                    pollset_add(listen_set, startfd++);
+ 1095|      0|            } else {
+ 1096|      0|                tftpd_log(LOG_ERR, "--systemd specified, but no file descriptors passed");
+ 1097|      0|                exit(EX_NOINPUT);
+ 1098|      0|            }
+ 1099|    575|        } else {
+ 1100|    575|            if (strlist_isempty(&dopt.listen_addrs))
+ 1101|      0|                strlist_add(&dopt.listen_addrs, ":");
+ 1102|       |
+ 1103|    575|            capset_before_listen();
+ 1104|       |
+ 1105|  1.15k|            for (ls = dopt.listen_addrs.list; ls; ls = ls->next)
+ 1106|    575|                listen_to(listen_set, ls->str, xopt.ai_fam);
+ 1107|       |
+ 1108|    575|            capset_none();
+ 1109|    575|        }
+ 1110|       |
+ 1111|    575|        strlist_free(&dopt.listen_addrs);
+ 1112|       |
+ 1113|    575|        if (pollset_isempty(listen_set)) {
+ 1114|      0|            tftpd_log(LOG_ERR, "no listen addresses available");
+ 1115|      0|            exit(EX_NOINPUT);
+ 1116|      0|        }
+ 1117|       |
+ 1118|       |        /* Daemonize this process */
+ 1119|       |        /* Note: when running in secure mode (-s), we must not chdir, since
+ 1120|       |           we are already in the proper directory. */
+ 1121|    575|        if (!dopt.nodaemon && daemon(dopt.secure, true) < 0) {
+ 1122|      0|            tftpd_log(LOG_ERR, "cannot daemonize: %s", strerror(errno));
+ 1123|      0|            exit(EX_OSERR);
+ 1124|      0|        }
+ 1125|    575|    } else {
+ 1126|      0|        if (pollset_isempty(listen_set)) {
+ 1127|       |            /*
+ 1128|       |             * inetd mode: 0 is our socket descriptor. dup() it so it is
+ 1129|       |             * not one of the special descriptor numbers.
+ 1130|       |             */
+ 1131|      0|            fd = dup(0);
+ 1132|      0|            if (fd < 0) {
+ 1133|      0|                tftpd_log(LOG_ERR, "dup failed: %s", strerror(errno));
+ 1134|      0|                exit(EX_OSERR);
+ 1135|      0|            }
+ 1136|      0|            pollset_add(listen_set, fd);
+ 1137|      0|        }
+ 1138|      0|    }
+ 1139|       |
+ 1140|       |    /* Block out stdin/stdout/stderr */
+ 1141|    575|    dup2(nullfd, 0);
+ 1142|    575|    dup2(nullfd, 1);
+ 1143|    575|    dup2(nullfd, 2);
+ 1144|       |
+ 1145|    575|    if (dopt.pidfile) {
+ 1146|      0|        FILE *pf = fopen(dopt.pidfile, "w");
+ 1147|      0|        if (!pf) {
+ 1148|      0|            tftpd_log(LOG_ERR,
+ 1149|      0|                      "cannot open pid file '%s' for writing: %s",
+ 1150|      0|                      dopt.pidfile, strerror(errno));
+ 1151|      0|            dopt.pidfile = NULL;
+ 1152|      0|        } else {
+ 1153|      0|            bool err = fprintf(pf, "%d\n", getpid()) < 0;
+ 1154|      0|            bool write_error = !!ferror(pf);
+ 1155|      0|            bool close_error = fclose(pf) != 0;
+ 1156|      0|            err = err || write_error || close_error;
+ 1157|      0|            if (err)
+ 1158|      0|                tftpd_log(LOG_ERR, "error writing pid file '%s': %s",
+ 1159|      0|                          dopt.pidfile, strerror(errno));
+ 1160|      0|        }
+ 1161|      0|    }
+ 1162|       |
+ 1163|    575|    cursor = 0;
+ 1164|  1.15k|    while ((fd = pollset_next(listen_set, &cursor, NULL)) >= 0) {
+ 1165|    575|        tftpd_config_socket(fd, false);
+ 1166|    575|        cygwin_set_socket_nonblock(fd, false);
+ 1167|    575|    }
+ 1168|       |
+ 1169|       |    /* This means we don't want to wait() for children */
+ 1170|       |#ifndef SA_NOCLDWAIT
+ 1171|       |#define SA_NOCLDWAIT 0
+ 1172|       |#endif
+ 1173|    575|    set_signal(SIGCHLD, SIG_IGN, SA_NOCLDSTOP | SA_NOCLDWAIT);
+ 1174|       |
+ 1175|       |    /*
+ 1176|       |     * These signals are handled synchronously: the handler simply
+ 1177|       |     * sets a flag, and expect pollset_poll() to return EINTR.
+ 1178|       |     */
+ 1179|    575|    set_signal(SIGHUP,  dopt.standalone ? handle_reload : handle_exit, 0);
+ 1180|    575|    set_signal(SIGTERM, handle_exit, 0);
+ 1181|    575|    set_signal(SIGINT,  handle_exit, 0);
+ 1182|       |
+ 1183|    575|    if (dopt.spec_umask || !dopt.unixperms)
+ 1184|      0|        umask(dopt.my_umask);
+ 1185|       |
+ 1186|    575|    tp = xmalloc(PKTSIZE);
+ 1187|       |
+ 1188|   844k|    while (1) {
+ 1189|   844k|        int what;
+ 1190|   844k|        int rv;
+ 1191|       |
+ 1192|   844k|        if (exit_signal) {
+ 1193|      1|            if (dopt.pidfile && unlink(dopt.pidfile)) {
+ 1194|      0|                tftpd_log(LOG_WARNING, "error removing pid file '%s': %s",
+ 1195|      0|                          dopt.pidfile, strerror(errno));
+ 1196|      0|                exit(EX_OSERR);
+ 1197|      1|            } else {
+ 1198|      1|                exit(0);
+ 1199|      1|            }
+ 1200|      1|	}
+ 1201|       |
+ 1202|   844k|        if (reload_signal) {
+ 1203|      0|            reload_signal = 0;
+ 1204|      0|            tftpd_rotatelog();
+ 1205|      0|#ifdef WITH_REGEX
+ 1206|      0|            if (dopt.rewrite_file) {
+ 1207|      0|                freerules(rewrite_rules);
+ 1208|      0|                rewrite_rules = read_remap_rules(dopt.rewrite_file);
+ 1209|      0|            }
+ 1210|      0|#endif
+ 1211|      0|        }
+ 1212|       |
+ 1213|   844k|        rv = pollset_poll(listen_set, POLLSET_IN, dopt.waittime);
+ 1214|   844k|        if (rv == -1 && errno == EINTR)
+ 1215|      1|            continue;           /* Signal caught, reloop */
+ 1216|       |
+ 1217|   844k|        if (rv == -1) {
+ 1218|      0|            tftpd_log(LOG_ERR, "listen loop: %s", strerror(errno));
+ 1219|      0|            exit(EX_IOERR);
+ 1220|   844k|        } else if (rv == 0) {
+ 1221|      0|            exit(0);            /* Timeout, return to inetd */
+ 1222|      0|        }
+ 1223|       |
+ 1224|   844k|        cursor = 0;
+ 1225|   844k|        what = POLLSET_IN;
+ 1226|   844k|        fd = pollset_next(listen_set, &cursor, &what);
+ 1227|   844k|        if (fd <= 0)
+ 1228|      0|            continue;
+ 1229|       |
+ 1230|   844k|        cygwin_set_socket_nonblock(fd, true);
+ 1231|   844k|        n = myrecvfrom(fd, tp, PKTSIZE, 0, &from, &myaddr);
+ 1232|   844k|        cygwin_set_socket_nonblock(fd, false);
+ 1233|       |
+ 1234|   844k|        if (n < 0) {
+ 1235|      0|            int error = errno;
+ 1236|       |
+ 1237|      0|            if (E_WOULD_BLOCK(error) || error == EINTR) {
+ 1238|      0|                continue;       /* Again, from the top */
+ 1239|      0|            } else {
+ 1240|      0|                tftpd_log(LOG_ERR, "recvfrom: %s", strerror(error));
+ 1241|      0|                exit(EX_IOERR);
+ 1242|      0|            }
+ 1243|      0|        }
+ 1244|       |
+ 1245|   844k|#ifdef HAVE_IPV6
+ 1246|   844k|        if ((from.sa.sa_family != AF_INET) && (from.sa.sa_family != AF_INET6)) {
+ 1247|      0|            tftpd_log(LOG_ERR, "received address was not AF_INET/AF_INET6,"
+ 1248|      0|                   " please check your inetd config");
+ 1249|      0|            exit(EX_PROTOCOL);
+ 1250|      0|        }
+ 1251|       |#else
+ 1252|       |        if (from.sa.sa_family != AF_INET) {
+ 1253|       |            tftpd_log(LOG_ERR, "received address was not AF_INET,"
+ 1254|       |                   " please check your inetd config");
+ 1255|       |            exit(EX_PROTOCOL);
+ 1256|       |        }
+ 1257|       |#endif
+ 1258|       |
+ 1259|       |        /*
+ 1260|       |         * Ignore the packet out of hand if it isn't a valid request packet
+ 1261|       |         */
+ 1262|   844k|        if (n < (int)sizeof(tp->th_opcode))
+ 1263|      0|            continue;           /* Packet too short */
+ 1264|   844k|        th_opcode = ntohs(tp->th_opcode);
+ 1265|   844k|        if (th_opcode != RRQ && th_opcode != WRQ)
+ 1266|  69.1k|            continue;
+ 1267|       |
+ 1268|   775k|        if (dopt.standalone) {
+ 1269|   775k|            union sock_addr sa;
+ 1270|   775k|            socklen_t len = sizeof sa;
+ 1271|   775k|            if (((from.sa.sa_family == AF_INET) &&
+ 1272|   775k|                 (myaddr.si.sin_addr.s_addr == INADDR_ANY))
+ 1273|   775k|#ifdef HAVE_IPV6
+ 1274|   775k|                || ((from.sa.sa_family == AF_INET6) &&
+ 1275|   775k|                    IN6_IS_ADDR_UNSPECIFIED(&from.s6.sin6_addr))
+ 1276|   775k|#endif
+ 1277|   775k|                ) {
+ 1278|       |                /* myrecvfrom() didn't capture the source address; but we might
+ 1279|       |                   have bound to a specific address, if so we should use it */
+ 1280|       |
+ 1281|      0|                if (!getsockname(fd, &sa.sa, &len) &&
+ 1282|      0|                    sa.sa.sa_family == from.sa.sa_family) {
+ 1283|      0|                    switch (sa.sa.sa_family) {
+ 1284|      0|                    case AF_INET:
+ 1285|      0|                        myaddr.si.sin_addr = sa.si.sin_addr;
+ 1286|      0|                        break;
+ 1287|      0|#ifdef HAVE_IPV6
+ 1288|      0|                    case AF_INET6:
+ 1289|      0|                        myaddr.s6.sin6_addr = sa.s6.sin6_addr;
+ 1290|      0|                        break;
+ 1291|      0|#endif
+ 1292|      0|                    default:
+ 1293|      0|                        break;
+ 1294|      0|                    }
+ 1295|      0|                }
+ 1296|      0|            }
+ 1297|   775k|        }
+ 1298|       |
+ 1299|       |        /*
+ 1300|       |         * Now that we have read the request packet from the UDP
+ 1301|       |         * socket, we fork and go back to listening to the socket.
+ 1302|       |         */
+ 1303|   775k|#ifdef HAVE_STFTP
+ 1304|       |        /* Unauthenticated requests end here: no process is created */
+ 1305|   775k|        if (sec_required)
+ 1306|   775k|            sec_is_write = ntohs(tp->th_opcode) == WRQ;
+ 1307|   775k|        if (sec_required && !sec_screen(tp, n, fd, &from))
+ 1308|   456k|            continue;
+ 1309|   319k|#endif
+ 1310|   319k|        fflush(NULL);
+ 1311|   319k|        pid = fork();
+ 1312|   319k|        if (pid < 0) {
+ 1313|      0|            tftpd_log(LOG_ERR, "fork: %s", strerror(errno));
+ 1314|      0|            exit(EX_OSERR);     /* Return to inetd, just in case */
+ 1315|   319k|        } else if (pid == 0) {
+ 1316|    574|            run_worker(tp, n);
+ 1317|    574|            abort();            /* It should not be possible to get here */
+ 1318|    574|        }
+ 1319|       |
+ 1320|   318k|        random_post_fork_parent();
+ 1321|   318k|#ifdef HAVE_STFTP
+ 1322|   318k|        stftp_wipe(&sec_hs, sizeof sec_hs);
+ 1323|   318k|        stftp_wipe(sec_p1, sizeof sec_p1);
+ 1324|   318k|#endif
+ 1325|   318k|    }
+ 1326|    575|}
+ 1327|       |
+ 1328|       |noreturn static void run_worker(struct tftphdr *tp, int n)
+ 1329|    574|{
+ 1330|       |    /* Child process: handle the actual request here */
+ 1331|    574|    post_fork();
+ 1332|    574|    random_post_fork_child();
+ 1333|       |
+ 1334|       |    /* Ignore SIGHUP; make SIGTERM and SIGINT kill the process */
+ 1335|    574|    set_signal(SIGHUP,  SIG_IGN, 0);
+ 1336|    574|    set_signal(SIGTERM, SIG_DFL, 0);
+ 1337|    574|    set_signal(SIGINT,  SIG_DFL, 0);
+ 1338|       |
+ 1339|       |    /* Make sure the log socket is still connected.  This has to be
+ 1340|       |       done before the chroot, while /dev/log is still accessible,
+ 1341|       |       so depending on the automatic re-opening by syslog() is unsafe. */
+ 1342|    574|    if (dopt.secure)
+ 1343|      0|        tftpd_reopenlog();
+ 1344|       |
+ 1345|       |    /*
+ 1346|       |     * Trim the part of the request packet not actually used. Most of the
+ 1347|       |     * time the request packet is *much* smaller, so freeing this memory
+ 1348|       |     * early helps memory reuse.
+ 1349|       |     */
+ 1350|    574|    tp = xrealloc(tp, n);
+ 1351|       |
+ 1352|       |    /* Close file descriptors we don't need */
+ 1353|    574|    close_listen_set();
+ 1354|       |
+ 1355|       |    /* Convert the client address to a string */
+ 1356|    574|    from_str = net_address(&from.sa, sizeof from);
+ 1357|       |
+ 1358|       |    /*
+ 1359|       |     * Get a socket.  This has to be done before the chroot(), since
+ 1360|       |     * some systems require access to /dev to create a socket, and
+ 1361|       |     * some users want to use a portrange in the privileged region.
+ 1362|       |     */
+ 1363|    574|    peer = socket(myaddr.sa.sa_family, SOCK_DGRAM, 0);
+ 1364|    574|    if (peer < 0) {
+ 1365|      0|        tftpd_log(LOG_ERR, "socket: %s", strerror(errno));
+ 1366|      0|        exit(EX_IOERR);
+ 1367|      0|    }
+ 1368|       |
+ 1369|    574|    capset_before_socket_bind();
+ 1370|       |
+ 1371|    574|    if (pick_port_bind(peer, &myaddr)) {
+ 1372|      0|        tftpd_log(LOG_ERR, "bind: %s", strerror(errno));
+ 1373|      0|        exit(EX_IOERR);
+ 1374|      0|    }
+ 1375|       |
+ 1376|       |    /* Chroot and drop privileges */
+ 1377|    574|    if (dopt.secure) {
+ 1378|      0|        capset_before_chroot();
+ 1379|       |
+ 1380|      0|        if (chroot(".") || chdir("/")) {
+ 1381|      0|            tftpd_log(LOG_ERR, "chroot: %s", strerror(errno));
+ 1382|      0|            exit(EX_OSERR);
+ 1383|      0|        }
+ 1384|      0|    }
+ 1385|       |
+ 1386|    574|    capset_before_setid();
+ 1387|       |
+ 1388|    574|#ifdef HAVE_SETRESGID
+ 1389|    574|    check_drop(setresgid(dopt.user.pw->pw_gid, dopt.user.pw->pw_gid,
+ 1390|    574|                         dopt.user.pw->pw_gid));
+ 1391|       |#elif defined(HAVE_SETREGID)
+ 1392|       |    check_drop(setregid(dopt.user.pw->pw_gid, dopt.user.pw->pw_gid));
+ 1393|       |#else
+ 1394|       |    check_drop(setegid(dopt.user.pw->pw_gid));
+ 1395|       |    check_drop(setgid(dopt.user.pw->pw_gid));
+ 1396|       |#endif
+ 1397|       |
+ 1398|    574|#ifdef HAVE_SETRESUID
+ 1399|    574|    check_drop(setresuid(dopt.user.pw->pw_uid, dopt.user.pw->pw_uid,
+ 1400|    574|                         dopt.user.pw->pw_uid));
+ 1401|       |#elif defined(HAVE_SETREUID)
+ 1402|       |    check_drop(setreuid(dopt.user.pw->pw_uid, dopt.user.pw->pw_uid));
+ 1403|       |#else
+ 1404|       |    /* Important: setuid() must come first */
+ 1405|       |    check_drop(setuid(dopt.user.pw->pw_uid));
+ 1406|       |    if (geteuid() != dopt.user.pw->pw_uid)
+ 1407|       |        check_drop(seteuid(dopt.user.pw->pw_uid));
+ 1408|       |#endif
+ 1409|       |
+ 1410|    574|    capset_none();
+ 1411|       |
+ 1412|       |    /* Process the request... */
+ 1413|       |
+ 1414|    574|    if (connect(peer, &from.sa, sizeof from) < 0) {
+ 1415|      0|        tftpd_log(LOG_ERR, "connect: %s", strerror(errno));
+ 1416|      0|        exit(EX_IOERR);
+ 1417|      0|    }
+ 1418|       |
+ 1419|    574|    tftpd_config_socket(peer, true);
+ 1420|       |
+ 1421|    574|    tftp(tp, n);
+ 1422|    574|    abort();                    /* It should not be possible to get here */
+ 1423|    574|}
+ 1424|       |
+ 1425|       |static const char *rewrite_access(const struct formats *,
+ 1426|       |                                  const char *, int, int, const char **);
+ 1427|       |static int validate_access(const char *, int, const struct formats *,
+ 1428|       |                           const char **);
+ 1429|       |static void tftp_sendfile(const struct formats *, struct tftphdr *, int,
+ 1430|       |                          const char *);
+ 1431|       |static void tftp_recvfile(const struct formats *, struct tftphdr *, int,
+ 1432|       |                          const char *, uintmax_t);
+ 1433|       |
+ 1434|       |#ifdef HAVE_STFTP
+ 1435|       |static void sec_accept(void);
+ 1436|       |static void sec_proven(void);
+ 1437|       |static char *sec_confine(const char *);
+ 1438|       |static const char *sec_rel;     /* request path below the device directory */
+ 1439|       |static int sec_open_beneath(const char *, int);
+ 1440|       |static int sec_check_upload(const char *, int, const struct formats *,
+ 1441|       |                            const char **);
+ 1442|       |static void sec_recvfile(const struct formats *, struct tftphdr *, int,
+ 1443|       |                         const char *, uintmax_t);
+ 1444|       |static int test_validate_fail(const char *, int, const struct formats *,
+ 1445|       |                              const char **);
+ 1446|       |#endif
+ 1447|       |
+ 1448|       |static const struct formats formats[] = {
+ 1449|       |    { "netascii", rewrite_access, validate_access,
+ 1450|       |      tftp_sendfile, tftp_recvfile, true},
+ 1451|       |    { "octet", rewrite_access, validate_access,
+ 1452|       |      tftp_sendfile, tftp_recvfile, false },
+ 1453|       |};
+ 1454|       |
+ 1455|       |/*
+ 1456|       | * Handle initial connection protocol.
+ 1457|       | */
+ 1458|       |noreturn static void tftp(struct tftphdr *tp, int size)
+ 1459|    574|{
+ 1460|    574|    char *cp, *end;
+ 1461|    574|    int argn, ecode;
+ 1462|    574|    const struct formats *pf = NULL;
+ 1463|    574|    char *origfilename, *request_filename = NULL;
+ 1464|    574|    const char *filename;
+ 1465|    574|    char *mode = NULL;
+ 1466|    574|    const char *errmsgptr;
+ 1467|    574|    const uint16_t tp_opcode = ntohs(tp->th_opcode);
+ 1468|    574|    const bool is_read = tp_opcode == RRQ;
+ 1469|    574|    uintmax_t upload_limit = 0;
+ 1470|    574|    char *val = NULL, *opt = NULL;
+ 1471|    574|    struct tftphdr *oack;
+ 1472|    574|    size_t oacklen;
+ 1473|       |
+ 1474|    574|#ifdef HAVE_STFTP
+ 1475|    574|    if (sec_required) {
+ 1476|    574|        sec_accept();           /* sec_screen() authenticated the request */
+ 1477|    574|    } else
+ 1478|      0|#endif
+ 1479|      0|    if (dopt.readonly && !is_read) {
+ 1480|      0|        nak(EACCESS, "server is readonly");
+ 1481|      0|        exit(0);
+ 1482|      0|    }
+ 1483|       |
+ 1484|    574|    origfilename = cp = (char *)&(tp->th_stuff);
+ 1485|    574|    argn = 0;
+ 1486|       |
+ 1487|    574|    end = (char *)tp + size;
+ 1488|       |
+ 1489|    574|#ifdef HAVE_STFTP
+ 1490|    574|    if (sec_required) {
+ 1491|       |        /* The real request is the authenticated payload */
+ 1492|    574|        origfilename = cp = (char *)sec_p1;
+ 1493|    574|        end = cp + sec_p1len;
+ 1494|    574|    }
+ 1495|    574|#endif
+ 1496|       |
+ 1497|  2.64k|    while (cp < end && *cp) {
+ 1498|  26.9k|        do {
+ 1499|  26.9k|            cp++;
+ 1500|  26.9k|        } while (cp < end && *cp);
+ 1501|       |
+ 1502|  2.24k|        if (cp == end) {
+ 1503|      0|            nak(EBADOP, "request not null-terminated");
+ 1504|      0|            exit(0);
+ 1505|      0|        }
+ 1506|       |
+ 1507|  2.24k|        argn++;
+ 1508|  2.24k|        if (argn == 1) {
+ 1509|    541|            mode = ++cp;
+ 1510|  1.70k|        } else if (argn == 2) {
+ 1511|    816|            ARRAY_FOREACH(pf, formats) {
+ 1512|    816|                if (ascii_strcaseeq(pf->f_mode, mode))
+ 1513|    283|                    goto found_format;
+ 1514|    816|            }
+ 1515|    171|            nak(EBADOP, "unknown mode");
+ 1516|    171|            exit(0);
+ 1517|       |
+ 1518|    283|        found_format:
+ 1519|    283|            opt = ++cp;
+ 1520|  1.25k|        } else if (argn & 1) {
+ 1521|    644|            val = ++cp;
+ 1522|    644|        } else {
+ 1523|    606|            parse_option(opt, val, cp-val);
+ 1524|    606|            opt = ++cp;
+ 1525|    606|        }
+ 1526|  2.24k|    }
+ 1527|       |
+ 1528|    403|    if (!pf) {
+ 1529|    120|        nak(EBADOP, "missing mode");
+ 1530|    120|        exit(0);
+ 1531|    120|    }
+ 1532|       |
+ 1533|    283|#ifdef HAVE_STFTP
+ 1534|    283|    if (sec_required) {
+ 1535|    283|        if (dopt.readonly && !is_read) {
+ 1536|      0|            nak(EACCESS, "server is readonly");
+ 1537|      0|            exit(0);
+ 1538|      0|        }
+ 1539|    283|        if (is_read ? !sec_dev.rd : !sec_dev.wr) {
+ 1540|      0|            nak(EACCESS, "not permitted for this device");
+ 1541|      0|            exit(0);
+ 1542|      0|        }
+ 1543|    283|    }
+ 1544|    283|#endif
+ 1545|       |
+ 1546|    283|    if (!is_read) {
+ 1547|       |        /*
+ 1548|       |         * If the client sent us tsize, verify up front that the upload is not
+ 1549|       |         * too big, and cap the upload size to match the tsize.
+ 1550|       |         */
+ 1551|    148|        const struct daemon_protocol_option *tsize_opt;
+ 1552|       |
+ 1553|    148|        upload_limit = dopt.max_upload;
+ 1554|    148|#ifdef HAVE_STFTP
+ 1555|    148|        if (sec_required && upload_limit > sec_dev.max_size)
+ 1556|    148|            upload_limit = sec_dev.max_size;
+ 1557|    148|#endif
+ 1558|    148|        tsize_opt = opt_requested(PO_TSIZE);
+ 1559|    148|        if (tsize_opt) {
+ 1560|     15|            if (tsize_opt->uint > upload_limit) {
+ 1561|      6|                nak(EACCESS, "upload exceeds maximum size");
+ 1562|      6|                exit(0);
+ 1563|      9|            } else {
+ 1564|      9|                upload_limit = tsize_opt->uint;
+ 1565|      9|            }
+ 1566|     15|        }
+ 1567|    148|    }
+ 1568|       |
+ 1569|    277|    file = NULL;
+ 1570|    277|    request_filename = xstrdup(origfilename);
+ 1571|    277|#ifdef HAVE_STFTP
+ 1572|       |    /* Remap rules may not open files outside the device directory */
+ 1573|    277|    struct formats sec_format = *pf;
+ 1574|       |
+ 1575|    277|    if (sec_required) {
+ 1576|    277|        sec_format.f_validate = test_validate_fail;
+ 1577|    277|        pf = &sec_format;
+ 1578|    277|    }
+ 1579|    277|#endif
+ 1580|    277|    if (!(filename = (*pf->f_rewrite)
+ 1581|    277|          (pf, origfilename, tp_opcode, from.sa.sa_family, &errmsgptr))) {
+ 1582|      0|        nak(EACCESS, errmsgptr);        /* File denied by mapping rule */
+ 1583|      0|        exit(0);
+ 1584|      0|    }
+ 1585|    277|    if (dopt.verbosity >= 1) {
+ 1586|      0|        if (!strcmp(filename, origfilename)) {
+ 1587|      0|            tftpd_log(LOG_NOTICE, "%s from %s filename %s",
+ 1588|      0|                      packet_type(tp_opcode), from_str, filename);
+ 1589|      0|        } else {
+ 1590|      0|            tftpd_log(LOG_NOTICE, "%s from %s filename %s remapped to %s",
+ 1591|      0|                      packet_type(tp_opcode), from_str, origfilename,
+ 1592|      0|                      filename);
+ 1593|      0|        }
+ 1594|      0|    }
+ 1595|       |    /*
+ 1596|       |     * If "file" is already set, then a file was already validated
+ 1597|       |     * and opened during remap processing.
+ 1598|       |     */
+ 1599|    277|#ifdef HAVE_STFTP
+ 1600|    277|    if (sec_required) {
+ 1601|    277|        sec_format.f_validate = validate_access;
+ 1602|    277|        filename = sec_confine(filename);
+ 1603|    277|        if (!filename) {
+ 1604|     86|            nak(EACCESS, "invalid pathname");
+ 1605|     86|            exit(0);
+ 1606|     86|        }
+ 1607|    191|        if (!is_read)
+ 1608|     96|            sec_format.f_validate = sec_check_upload;
+ 1609|    191|    }
+ 1610|    191|#endif
+ 1611|    191|    if (!file) {
+ 1612|    191|        ecode = (*pf->f_validate)(filename, tp_opcode, pf, &errmsgptr);
+ 1613|    191|        if (ecode == ENOTFOUND)
+ 1614|      0|            tftpd_log(LOG_NOTICE, "%s: file not found: %s",
+ 1615|      0|                      from_str, filename);
+ 1616|    191|        if (ecode) {
+ 1617|     91|            nak(ecode, errmsgptr);
+ 1618|     91|            exit(0);
+ 1619|     91|        }
+ 1620|    191|    }
+ 1621|       |
+ 1622|    100|#ifdef HAVE_STFTP
+ 1623|    100|    if (sec_required && xopt.max_windowsize > STFTP_MAX_WINDOW)
+ 1624|    100|        xopt.max_windowsize = STFTP_MAX_WINDOW;
+ 1625|    100|#endif
+ 1626|       |
+ 1627|    100|    oacklen = negotiate_options(&oack);
+ 1628|       |
+ 1629|    100|#ifdef HAVE_STFTP
+ 1630|    100|    if (sec_required) {
+ 1631|       |        /* P2 is the body of the plain OACK */
+ 1632|    100|        struct tftphdr *plain = oack;
+ 1633|       |
+ 1634|    100|        rollover_val = 0;
+ 1635|    100|        sec.window = windowsize;
+ 1636|    100|        if (stftp_reserve(&sec, segsize))
+ 1637|      0|            exit(EX_OSERR);
+ 1638|    100|        oack = sec_oack(plain ? (const uint8_t *)plain + 2 : (const uint8_t *)"",
+ 1639|    100|                        oacklen ? oacklen - 2 : 0, &oacklen);
+ 1640|    100|        xfree(plain);
+ 1641|    100|        if (!oack)
+ 1642|      0|            exit(0);
+ 1643|    100|    }
+ 1644|    100|#endif
+ 1645|       |
+ 1646|       |    /* There are no more uses of the request packet after this point */
+ 1647|    100|    xfree(tp);
+ 1648|       |
+ 1649|    100|    tftp_set_socket_buffers(peer, segsize, windowsize, is_read);
+ 1650|       |
+ 1651|    100|    switch (tp_opcode) {
+ 1652|     42|    case RRQ:
+ 1653|     42|        (*pf->f_send) (pf, oack, oacklen, request_filename);
+ 1654|     42|        break;
+ 1655|     58|    case WRQ:
+ 1656|     58|#ifdef HAVE_STFTP
+ 1657|     58|        if (sec_required) {
+ 1658|     58|            sec_recvfile(pf, oack, oacklen, request_filename, upload_limit);
+ 1659|     58|            break;
+ 1660|     58|        }
+ 1661|      0|#endif
+ 1662|      0|        (*pf->f_recv) (pf, oack, oacklen, request_filename, upload_limit);
+ 1663|      0|        break;
+ 1664|      0|    default:
+ 1665|       |        /* This shouldn't happen... */
+ 1666|      0|        break;
+ 1667|    100|    }
+ 1668|       |
+ 1669|     70|    exit(0);                    /* Request completed */
+ 1670|    100|}
+ 1671|       |
+ 1672|       |/*
+ 1673|       | * Keep at least one full window for retransmission, then for
+ 1674|       | * asynchronous I/O allow for the largest of:
+ 1675|       | * 1. one full TFTP window;
+ 1676|       | * 2. two full TFTP blocks;
+ 1677|       | * 3. IO_RING_MIN_BYTES (256 KiB by default).
+ 1678|       | */
+ 1679|       |static unsigned int io_ring_slots(void)
+ 1680|     77|{
+ 1681|     77|#ifdef HAVE_PTHREAD
+ 1682|     77|    unsigned int io_slots;
+ 1683|       |
+ 1684|     77|    io_slots = (segsize + IO_RING_MIN_BYTES - 1) / segsize;
+ 1685|     77|    if (io_slots < windowsize)
+ 1686|      4|        io_slots = windowsize;
+ 1687|     77|    if (io_slots < 2)
+ 1688|      0|        io_slots = 2;
+ 1689|       |
+ 1690|     77|    return windowsize + io_slots;
+ 1691|       |#else
+ 1692|       |    return windowsize;
+ 1693|       |#endif
+ 1694|     77|}
+ 1695|       |
+ 1696|       |static bool io_is_threaded(void)
+ 1697|     77|{
+ 1698|     77|#ifdef HAVE_PTHREAD
+ 1699|     77|    return true;
+ 1700|       |#else
+ 1701|       |    return false;
+ 1702|       |#endif
+ 1703|     77|}
+ 1704|       |
+ 1705|       |/*
+ 1706|       | * Parse an RFC2347 option; we limit the arguments to positive
+ 1707|       | * integers which matches all our current options.
+ 1708|       | */
+ 1709|       |static void parse_option(const char *opt, const char *val, size_t vlen)
+ 1710|    606|{
+ 1711|    606|    struct daemon_protocol_option *po;
+ 1712|       |
+ 1713|       |    /* Global option-parsing variables initialization */
+ 1714|    606|    if (!*opt || !vlen)
+ 1715|      0|        return;
+ 1716|       |
+ 1717|  3.22k|    ARRAY_FOREACH(po, protocol_options) {
+ 1718|  3.22k|        if (ascii_strcaseeq(po->name, opt)) {
+ 1719|       |            /*
+ 1720|       |             * Save the name in the same case as the client sent;
+ 1721|       |             * it's not supposed to matter but broken TFTP clients abound.
+ 1722|       |             */
+ 1723|    444|            po->client_name = opt;
+ 1724|       |
+ 1725|    444|            switch (po->otype) {
+ 1726|    444|            case POT_UINT:
+ 1727|    444|            {
+ 1728|    444|                uintmax_t v;
+ 1729|    444|                char *vend;
+ 1730|    444|                if (!ascii_isdigit(val[0]))
+ 1731|     79|                    return;		/* Invalid or signed number */
+ 1732|    365|                errno = 0;
+ 1733|    365|                v = strtoumax(val, &vend, 10);
+ 1734|    365|                if (vend != val + vlen || errno)
+ 1735|     66|                    return;		/* Invalid number */
+ 1736|       |
+ 1737|    299|                po->uint = v;
+ 1738|    299|                break;
+ 1739|    365|            }
+ 1740|      0|            case POT_STR:
+ 1741|      0|                break;
+ 1742|      0|            default:
+ 1743|      0|                return;         /* Invalid type, should not happen */
+ 1744|    444|            }
+ 1745|       |
+ 1746|    299|            xfree(po->str);
+ 1747|    299|            po->str = xmemdup(val, po->dsize = vlen + 1);
+ 1748|    299|            po->flags |= POF_REQ;
+ 1749|    299|            return;
+ 1750|    444|        }
+ 1751|  3.22k|    }
+ 1752|    606|}
+ 1753|       |
+ 1754|       |/*
+ 1755|       | * Select the options to acknowledge; return true if at least one
+ 1756|       | * option should be acknowledged.
+ 1757|       | */
+ 1758|       |static void negotiate_blksize(void)
+ 1759|    100|{
+ 1760|    100|    struct daemon_protocol_option *blk  = opt_requested(PO_BLKSIZE);
+ 1761|    100|    struct daemon_protocol_option *blk2 = opt_requested(PO_BLKSIZE2);
+ 1762|    100|    unsigned int blksize = 0;
+ 1763|    100|    unsigned int max_blksize;
+ 1764|       |
+ 1765|    100|    max_blksize = tftp_max_blksize(peer, &from);
+ 1766|    100|#ifdef HAVE_STFTP
+ 1767|    100|    if (sec_required && xopt.blksize <= 0 &&
+ 1768|    100|        max_blksize >= SEGSIZE + STFTP_TAG)
+ 1769|      0|        max_blksize -= STFTP_TAG;
+ 1770|    100|#endif
+ 1771|       |
+ 1772|    100|    if (blk2) {
+ 1773|     14|        if (blk2->uint < MIN_SEGSIZE) {
+ 1774|      3|            blk2 = NULL;
+ 1775|     11|        } else {
+ 1776|     11|            unsigned int lb;
+ 1777|       |
+ 1778|     11|            if (blk2->uint > max_blksize)
+ 1779|      6|                blksize = max_blksize;
+ 1780|      5|            else
+ 1781|      5|                blksize = blk2->uint;
+ 1782|       |
+ 1783|       |            /* Round down to a power of 2 */
+ 1784|    107|            while ((lb = blksize & (blksize - 1)))
+ 1785|     96|                blksize = lb;
+ 1786|     11|        }
+ 1787|     14|    }
+ 1788|    100|    if (blk) {
+ 1789|     17|        if (blk->uint < MIN_SEGSIZE) {
+ 1790|      2|            blk = NULL;
+ 1791|     15|        } else {
+ 1792|     15|            if (blk->uint > max_blksize) {
+ 1793|      8|                blksize = max_blksize;
+ 1794|      8|            } else if (blksize > blk->uint) {
+ 1795|      0|                blk = NULL;		/* blksize2 wins, reject blksize */
+ 1796|      7|            } else {
+ 1797|      7|                blksize = blk->uint;
+ 1798|      7|            }
+ 1799|     15|        }
+ 1800|     17|    }
+ 1801|       |
+ 1802|    100|    if (!blksize)
+ 1803|     77|        blk = blk2 = NULL;
+ 1804|       |
+ 1805|    100|    if (blk) {
+ 1806|     15|        blk->flags |= POF_ACK;
+ 1807|     15|        blk->uint    = blksize;
+ 1808|     15|    }
+ 1809|       |
+ 1810|    100|    if (blksize & (blksize - 1)) {
+ 1811|     13|        blk2 = NULL;            /* Not a power of 2 */
+ 1812|     87|    } else if (blk2) {
+ 1813|      9|        blk2->flags |= POF_ACK;
+ 1814|      9|        blk2->uint    = blksize;
+ 1815|      9|    }
+ 1816|       |
+ 1817|    100|    if (!blk && !blk2)
+ 1818|     77|        blksize = SEGSIZE;      /* No blksize option successfully negotiated */
+ 1819|       |
+ 1820|    100|    segsize = blksize;
+ 1821|    100|}
+ 1822|       |
+ 1823|       |static void negotiate_windowsize(void)
+ 1824|    100|{
+ 1825|    100|    struct daemon_protocol_option *ws = opt_requested(PO_WINDOWSIZE);
+ 1826|    100|    unsigned int window = 1;
+ 1827|       |
+ 1828|    100|    if (ws && ws->uint > 1) {
+ 1829|     12|        if (ws->uint > xopt.max_windowsize)
+ 1830|      8|            window = xopt.max_windowsize;
+ 1831|      4|        else
+ 1832|      4|            window = ws->uint;
+ 1833|       |
+ 1834|     12|        if ((uintmax_t)window * segsize > dopt.max_windowbytes)
+ 1835|      0|            window = dopt.max_windowbytes / (uintmax_t)segsize;
+ 1836|       |
+ 1837|     12|        if (window > 1) {
+ 1838|     12|            ws->flags |= POF_ACK;
+ 1839|     12|            ws->uint    = window;
+ 1840|     12|        } else {
+ 1841|      0|            window = 1;
+ 1842|      0|        }
+ 1843|     12|    }
+ 1844|       |
+ 1845|    100|    windowsize = window;
+ 1846|    100|}
+ 1847|       |
+ 1848|       |static void negotiate_tsize(void)
+ 1849|    100|{
+ 1850|    100|    struct daemon_protocol_option *ts = opt_requested(PO_TSIZE);
+ 1851|       |
+ 1852|    100|    if (!ts)
+ 1853|     87|        return;
+ 1854|       |
+ 1855|     13|    switch (tsize.mode) {
+ 1856|      3|    case TSIZE_NAK:
+ 1857|       |        /* RRQ, but the size is not available (netascii) */
+ 1858|      3|        break;
+ 1859|      4|    case TSIZE_READ:
+ 1860|       |        /*
+ 1861|       |         * RRQ, and the size is available (octet). However, RFC 2349
+ 1862|       |         * requires that the option value is 0, so refuse the option
+ 1863|       |         * if the value is anything else.
+ 1864|       |         */
+ 1865|      4|        if (!ts->uint) {
+ 1866|      2|            ts->uint = tsize.size;
+ 1867|      2|            ts->flags |= POF_ACK;
+ 1868|      2|        }
+ 1869|      4|        break;
+ 1870|      6|    case TSIZE_WRITE:
+ 1871|       |        /* WRQ: echo back the tsize specified. */
+ 1872|      6|        tsize.size = ts->uint;
+ 1873|      6|        ts->flags |= POF_ACK;
+ 1874|      6|        break;
+ 1875|      0|    default:
+ 1876|      0|        abort();            /* Impossible */
+ 1877|     13|    }
+ 1878|     13|}
+ 1879|       |
+ 1880|       |static void negotiate_timeout(void)
+ 1881|    100|{
+ 1882|    100|    struct daemon_protocol_option *tos = opt_requested(PO_TIMEOUT);
+ 1883|    100|    struct daemon_protocol_option *tou = opt_requested(PO_UTIMEOUT);
+ 1884|    100|    unsigned long to = 0;
+ 1885|    100|    unsigned long tos_us = 0;
+ 1886|       |
+ 1887|    100|    if (tos) {
+ 1888|     14|        if (tos->uint < MIN_TIMEOUT_SEC || tos->uint > MAX_TIMEOUT_SEC) {
+ 1889|     12|            tos = NULL;
+ 1890|     12|        } else {
+ 1891|      2|            to = tos_us = tos->uint * USEC_PER_SEC;
+ 1892|      2|        }
+ 1893|     14|    }
+ 1894|    100|    if (tou) {
+ 1895|     11|        if (tou->uint < MIN_TIMEOUT || tou->uint > MAX_TIMEOUT) {
+ 1896|      5|            tou = NULL;
+ 1897|      6|        } else {
+ 1898|       |            /*
+ 1899|       |             * utimeout takes priority over timeout, ack
+ 1900|       |             * timeout if and only if it is the same value as
+ 1901|       |             * utimeout.
+ 1902|       |             */
+ 1903|      6|            to = tou->uint;
+ 1904|      6|            if (tos_us != to)
+ 1905|      6|                tos = NULL;
+ 1906|      6|        }
+ 1907|     11|    }
+ 1908|    100|    if (tos)
+ 1909|      2|        tos->flags |= POF_ACK;
+ 1910|    100|    if (tou)
+ 1911|      6|        tou->flags |= POF_ACK;
+ 1912|       |
+ 1913|    100|    if (to) {
+ 1914|      8|        rexmtval = timeout = to;
+ 1915|      8|        maxtimeout = rexmtval * TIMEOUT_LIMIT;
+ 1916|      8|    }
+ 1917|    100|}
+ 1918|       |
+ 1919|       |static void negotiate_rollover(void)
+ 1920|    100|{
+ 1921|    100|    struct daemon_protocol_option *ro = opt_requested(PO_ROLLOVER);
+ 1922|       |
+ 1923|    100|    uintmax_t max = 1;
+ 1924|       |
+ 1925|    100|#ifdef HAVE_STFTP
+ 1926|    100|    if (sec_required)
+ 1927|    100|        max = 0;                /* records assume the block wraps to 0 */
+ 1928|    100|#endif
+ 1929|       |
+ 1930|    100|    if (ro && ro->uint <= max) {
+ 1931|      0|        rollover_val = ro->uint;
+ 1932|      0|        ro->flags |= POF_ACK;
+ 1933|    100|    } else {
+ 1934|    100|        rollover_val = 0;
+ 1935|    100|    }
+ 1936|    100|}
+ 1937|       |
+ 1938|       |static void negotiate_cookie(void)
+ 1939|    100|{
+ 1940|    100|    struct daemon_protocol_option *po = opt_requested(PO_COOKIE);
+ 1941|       |
+ 1942|    100|    if (po && po->dsize <= TFTP_MAX_COOKIE+1)
+ 1943|      0|        po->flags |= POF_ACK;
+ 1944|    100|}
+ 1945|       |
+ 1946|       |/*
+ 1947|       | * Build an OACK packet in a new buffer and return the size. If there
+ 1948|       | * are NO options agreed upon, then return 0 and do not allocate a
+ 1949|       | * buffer.
+ 1950|       | */
+ 1951|       |static size_t build_oack(struct tftphdr **tpp)
+ 1952|    100|{
+ 1953|    100|    struct daemon_protocol_option *po;
+ 1954|    100|    struct tftphdr *tp;
+ 1955|    100|    char *p;
+ 1956|    100|    size_t bufsize = 0;
+ 1957|       |
+ 1958|    800|    ARRAY_FOREACH(po, protocol_options) {
+ 1959|    800|        if (opt_granted(po)) {
+ 1960|     52|            switch (po->otype) {
+ 1961|     52|            case POT_UINT:
+ 1962|       |                /* Update the option data buffer */
+ 1963|     52|                xfree(po->str);
+ 1964|     52|                po->dsize = xasprintf(&po->str, "%"PRIuMAX, po->uint) + 1;
+ 1965|     52|                break;
+ 1966|      0|            default:
+ 1967|      0|                break;
+ 1968|     52|            }
+ 1969|     52|            bufsize += po->nsize + po->dsize;
+ 1970|    748|        } else {
+ 1971|       |            /* This option was never granted, so no need to carry its data */
+ 1972|    748|            xdelete(po->str);
+ 1973|    748|        }
+ 1974|    800|    }
+ 1975|       |
+ 1976|    100|    if (!bufsize) {
+ 1977|       |        /* No granted options, no OACK phase */
+ 1978|     64|        *tpp = NULL;
+ 1979|     64|        return 0;
+ 1980|     64|    }
+ 1981|       |
+ 1982|     36|    *tpp = tp = xmalloc(bufsize + 2);
+ 1983|     36|    tp->th_opcode = htons(OACK);
+ 1984|     36|    p = tp->th_stuff;
+ 1985|       |
+ 1986|    288|    ARRAY_FOREACH(po, protocol_options) {
+ 1987|    288|        if (opt_granted(po)) {
+ 1988|     52|            p = mempcpy(p, po->client_name, po->nsize);
+ 1989|     52|            p = mempcpy(p, po->str, po->dsize);
+ 1990|     52|        }
+ 1991|    288|    }
+ 1992|       |
+ 1993|     36|    return p - (char *)tp;
+ 1994|    100|}
+ 1995|       |
+ 1996|       |static size_t negotiate_options(struct tftphdr **tpp)
+ 1997|    100|{
+ 1998|    100|    if (dopt.reject_all_options) {
+ 1999|      0|        *tpp = NULL;
+ 2000|      0|        return 0;
+ 2001|      0|    }
+ 2002|       |
+ 2003|    100|    negotiate_blksize();
+ 2004|    100|    negotiate_windowsize();
+ 2005|    100|    negotiate_tsize();
+ 2006|    100|    negotiate_timeout();
+ 2007|    100|    negotiate_rollover();
+ 2008|    100|    negotiate_cookie();
+ 2009|       |
+ 2010|    100|    return build_oack(tpp);
+ 2011|    100|}
+ 2012|       |
+ 2013|       |/*
+ 2014|       | * Normalize a filename string according to the dopt.normalize
+ 2015|       | * setting. This string MUST have been allocated in heap storage, and
+ 2016|       | * may be changed.
+ 2017|       | */
+ 2018|       |static char *normalize_path(char *fn)
+ 2019|    277|{
+ 2020|    277|    if (!fn)
+ 2021|      0|        return fn;
+ 2022|       |
+ 2023|    277|    if (dopt.normalize >= NORM_ROOT) {
+ 2024|       |        /* Add a leading slash if missing */
+ 2025|      0|        if (fn[0] != '/') {
+ 2026|      0|            size_t len = strlen(fn);
+ 2027|      0|            fn = xrealloc(fn, len+2);
+ 2028|      0|            memmove(fn+1, fn, len+1);
+ 2029|      0|            fn[0] = '/';
+ 2030|      0|        }
+ 2031|      0|    }
+ 2032|       |
+ 2033|    277|    if (dopt.normalize >= NORM_PATH) {
+ 2034|       |        /* Handle // /./ /../ -- the first character is already / */
+ 2035|      0|        const char *p = fn;
+ 2036|      0|        char *q = fn;
+ 2037|      0|        char c;
+ 2038|       |
+ 2039|      0|        while ((c = *p++)) {
+ 2040|      0|            *q++ = c;
+ 2041|      0|            while (c == '/') {
+ 2042|      0|                while ((c = *p) && c == '/')
+ 2043|      0|                    p++;
+ 2044|       |
+ 2045|      0|                if (c == '.') {
+ 2046|      0|                    if (!p[1] || p[1] == '/') {
+ 2047|       |                        /* Skip . path component */
+ 2048|      0|                        p += 1;
+ 2049|      0|                    } else if (p[1] == '.' && (!p[2] || p[2] == '/')) {
+ 2050|       |                        /* .. path component; drop one level if there is one */
+ 2051|      0|                        if (q > fn+1) {
+ 2052|      0|                            q--;        /* Drop immediately previous slash */
+ 2053|      0|                            while (q > fn && q[-1] != '/')
+ 2054|      0|                                q--;
+ 2055|      0|                        }
+ 2056|      0|                        p += 2;
+ 2057|      0|                    }
+ 2058|      0|                    c = *p;
+ 2059|      0|                }
+ 2060|      0|            }
+ 2061|      0|        }
+ 2062|      0|        *q = '\0';
+ 2063|      0|    }
+ 2064|       |
+ 2065|    277|    return fn;
+ 2066|    277|}
+ 2067|       |
+ 2068|       |#ifdef WITH_REGEX
+ 2069|       |
+ 2070|       |/*
+ 2071|       | * This is called by the remap engine when it encounters macros such
+ 2072|       | * as \i. It should put the output in a static buffer and put the
+ 2073|       | * buffer address in *output, then return the length of the output
+ 2074|       | * not including the terminal null.
+ 2075|       | *
+ 2076|       | * Return (size_t)-1 for an invalid macro, which then will be handled
+ 2077|       | * by the substitution code.
+ 2078|       | */
+ 2079|       |static char hexchar(unsigned char c)
+ 2080|      0|{
+ 2081|      0|    return c >= 10 ? (c + 'A' - 10) : c + '0';
+ 2082|      0|}
+ 2083|       |
+ 2084|       |static size_t rewrite_macros(char macro, const char **output)
+ 2085|      0|{
+ 2086|      0|#ifdef INET6_ADDRSTRLEN
+ 2087|      0|    static char obuf[INET_ADDRSTRLEN > 64 ? INET_ADDRSTRLEN : 64];
+ 2088|       |#else
+ 2089|       |    static char obuf[64];
+ 2090|       |#endif
+ 2091|      0|    const unsigned char *cp;
+ 2092|      0|    size_t bytes;
+ 2093|       |
+ 2094|      0|    *output = obuf;
+ 2095|       |
+ 2096|      0|    switch (from.sa.sa_family) {
+ 2097|      0|    case AF_INET:
+ 2098|      0|        cp = (const unsigned char *)&from.si.sin_addr;
+ 2099|      0|        bytes = 4;
+ 2100|      0|        break;
+ 2101|      0|#ifdef HAVE_IPV6
+ 2102|      0|    case AF_INET6:
+ 2103|      0|        cp = (const unsigned char *)&from.s6.sin6_addr;
+ 2104|      0|        bytes = 16;
+ 2105|      0|        break;
+ 2106|      0|#endif
+ 2107|      0|    default:
+ 2108|      0|        return -1;               /* Unknown address family... */
+ 2109|      0|    }
+ 2110|       |
+ 2111|      0|    switch (macro) {
+ 2112|      0|    case 'i':
+ 2113|      0|    {
+ 2114|      0|        const char *p = inet_ntop(from.sa.sa_family, SOCKADDR_P(&from),
+ 2115|      0|                                  obuf, sizeof obuf);
+ 2116|      0|        return p ? strlen(p) : 0;
+ 2117|      0|    }
+ 2118|       |
+ 2119|      0|    case 'x':
+ 2120|      0|    {
+ 2121|      0|        char *p = obuf;
+ 2122|      0|        while (bytes--) {
+ 2123|      0|            unsigned char c = *cp++;
+ 2124|      0|            *p++ = hexchar(c >> 4);
+ 2125|      0|            *p++ = hexchar(c & 15);
+ 2126|      0|        }
+ 2127|      0|        return (size_t)(p - obuf);
+ 2128|      0|    }
+ 2129|       |
+ 2130|      0|    default:
+ 2131|      0|        return -1;              /* No such macro */
+ 2132|      0|    }
+ 2133|      0|}
+ 2134|       |#endif
+ 2135|       |
+ 2136|       |static int test_validate_fail(const char *filename, int mode,
+ 2137|       |                              const struct formats *pf,
+ 2138|       |                              const char **errmsg)
+ 2139|      0|{
+ 2140|      0|    (void)filename;
+ 2141|      0|    (void)mode;
+ 2142|      0|    (void)pf;
+ 2143|      0|    if (errmsg)
+ 2144|      0|        *errmsg = "Just testing...";
+ 2145|      0|    return EACCESS;
+ 2146|      0|}
+ 2147|       |
+ 2148|       |static void rewrite_test(FILE *tf)
+ 2149|      0|{
+ 2150|      0|    static const struct formats test_dummy_format =
+ 2151|      0|        { "dummy", NULL, test_validate_fail, NULL, NULL, false };
+ 2152|      0|#ifdef HAVE_IPV6
+ 2153|       |    /* Dummy addresses from netblocks assigned for documentation */
+ 2154|      0|    static const uint8_t phony_ip6_addr[16] =
+ 2155|      0|        { 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+ 2156|      0|          0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef };
+ 2157|      0|#endif
+ 2158|      0|    static const uint8_t phony_ip4_addr[4] = { 192, 0, 2, 34 };
+ 2159|      0|    char *line = xmalloc(MAX_SEGSIZE + 1);
+ 2160|      0|    int mode = dopt.cancreate ? WRQ : RRQ;
+ 2161|      0|    sa_family_t af = xopt.ai_fam;
+ 2162|       |
+ 2163|      0|    memset(&from, 0, sizeof from);
+ 2164|       |
+ 2165|      0|    switch (af) {
+ 2166|      0|#ifdef HAVE_IPV6
+ 2167|      0|    case AF_INET6:
+ 2168|      0|        memcpy(&from.s6.sin6_addr, phony_ip6_addr, 16);
+ 2169|      0|        break;
+ 2170|      0|#endif
+ 2171|      0|    default:
+ 2172|      0|        af = AF_INET;
+ 2173|      0|        memcpy(&from.si.sin_addr, phony_ip4_addr, 4);
+ 2174|      0|        break;
+ 2175|      0|    }
+ 2176|      0|    from.sa.sa_family = af;
+ 2177|      0|    from_str = net_address(&from.sa, sizeof from);
+ 2178|       |
+ 2179|      0|    while (fgets(line, MAX_SEGSIZE + 1, tf)) {
+ 2180|      0|        const char *msg;
+ 2181|      0|        char *out;
+ 2182|      0|        char *nl = strchr(line, '\n');
+ 2183|      0|        if (!nl)
+ 2184|      0|            continue;
+ 2185|       |
+ 2186|      0|        *nl = '\0';
+ 2187|      0|        out = rewrite_string(&test_dummy_format, line, rewrite_rules,
+ 2188|      0|                             mode, af, rewrite_macros, &msg);
+ 2189|      0|        out = normalize_path(out);
+ 2190|       |
+ 2191|      0|        if (out) {
+ 2192|      0|            printf("%s\n", out);
+ 2193|      0|            xfree(out);
+ 2194|      0|        } else {
+ 2195|      0|            printf("ERROR: %s\n", msg);
+ 2196|      0|        }
+ 2197|      0|    }
+ 2198|      0|    xfree(line);
+ 2199|      0|}
+ 2200|       |
+ 2201|       |/*
+ 2202|       | * Modify the filename, if applicable.  If it returns NULL, deny the access.
+ 2203|       | * Returns either filename or a newly malloc'd buffer.
+ 2204|       | */
+ 2205|       |static const char *rewrite_access(const struct formats *pf,
+ 2206|       |                                  const char *filename,
+ 2207|       |                                  int mode, int af, const char **msg)
+ 2208|    277|{
+ 2209|    277|    char *fn;
+ 2210|       |
+ 2211|    277|    fn = rewrite_string(pf, filename, rewrite_rules, mode,
+ 2212|    277|                        af, rewrite_macros, msg);
+ 2213|    277|    fn = normalize_path(fn);
+ 2214|       |
+ 2215|    277|    return fn;
+ 2216|    277|}
+ 2217|       |
+ 2218|       |/*
+ 2219|       | * Validate file access and open the corresponding file.  Returns 0 if
+ 2220|       | * OK and the global variable "file" contains an open file handle.  On
+ 2221|       | * failure, returns an error code. The error code is negative if it is
+ 2222|       | * an errno and strerror() should be used for the error message, or
+ 2223|       | * positive if it is a TFTP status code and *errmsg is set.
+ 2224|       | *
+ 2225|       | * Since we have no uid or gid, for now require
+ 2226|       | * file to exist and be publicly readable/writable, unless -p
+ 2227|       | * specified.  If we were invoked with arguments from inetd then the
+ 2228|       | * file must also be in one of the given directory prefixes.  Note
+ 2229|       | * also, full path name must be given as we have no login directory.
+ 2230|       | *
+ 2231|       | * This function is also responsible for canonicalizing file paths.
+ 2232|       | *
+ 2233|       | * If "validate" is not set, the file path is used as-is, and kernel
+ 2234|       | * is expected to enforce any namespace restrictions.  "validate" is
+ 2235|       | * forced set after command line parsing if neither "secure" nor
+ 2236|       | * "jail" are set.
+ 2237|       | */
+ 2238|       |static int validate_access(const char *filename, int mode,
+ 2239|       |			   const struct formats *pf,
+ 2240|       |                           const char **errmsg)
+ 2241|     95|{
+ 2242|     95|    const bool is_read = mode == RRQ;
+ 2243|     95|    struct stat stbuf;
+ 2244|     95|    int fd, omode;
+ 2245|     95|    char *fnbuf = NULL;
+ 2246|     95|    const char * const **dirp;
+ 2247|     95|    char stdio_mode[3];
+ 2248|     95|    bool unlinkable;
+ 2249|       |
+ 2250|     95|    tsize.mode = TSIZE_NAK;
+ 2251|     95|    *errmsg = NULL;
+ 2252|     95|    unlink_info = NULL;
+ 2253|       |
+ 2254|     95|    if (dopt.validate) {
+ 2255|     95|        const char **pathlist = parse_path(filename, true);
+ 2256|       |
+ 2257|     95|        if (!pathlist) {
+ 2258|     20|            *errmsg = "Invalid pathname specified";
+ 2259|     20|            return (EACCESS);
+ 2260|     20|        }
+ 2261|       |
+ 2262|     75|        for (dirp = dopt.dirs; *dirp; dirp++) {
+ 2263|     75|            if (compare_paths(pathlist, *dirp) & 2)
+ 2264|     75|                break;
+ 2265|     75|        }
+ 2266|     75|        if (!*dirp) {
+ 2267|      0|            *errmsg = "Forbidden directory";
+ 2268|      0|            return (EACCESS);
+ 2269|      0|        }
+ 2270|       |
+ 2271|     75|        filename = fnbuf = build_path(dopt.path_prefix, pathlist);
+ 2272|     75|        free(pathlist);
+ 2273|     75|    }
+ 2274|       |
+ 2275|     75|    tftpd_log(LOG_DEBUG, "%s: final filename: %s", from_str, filename);
+ 2276|       |
+ 2277|       |    /*
+ 2278|       |     * We use different a different permissions scheme if `cancreate' is
+ 2279|       |     * set.
+ 2280|       |     */
+ 2281|     75|    omode = pf->f_convert ? O_TEXT : O_BINARY;
+ 2282|     75|    if (is_read) {
+ 2283|     75|        omode |= O_RDONLY;
+ 2284|     75|        unlinkable = false;
+ 2285|     75|    } else {
+ 2286|      0|        omode |= O_WRONLY;
+ 2287|       |        /* O_NOFOLLOW here prevents creating a file at the end of symlink */
+ 2288|      0|        if (dopt.cancreate)
+ 2289|      0|            omode |= O_CREAT | O_NOFOLLOW;
+ 2290|       |#ifndef HAVE_FTRUNCATE
+ 2291|       |        omode |= O_TRUNC;       /* This really sucks on a dupe */
+ 2292|       |#endif
+ 2293|      0|        unlinkable = dopt.cancreate;
+ 2294|      0|    }
+ 2295|       |
+ 2296|     75|    fd = -1;
+ 2297|     75|#ifdef HAVE_STFTP
+ 2298|     75|    if (sec_required) {         /* reads only: uploads are checked apart */
+ 2299|     75|        fd = sec_open_beneath(sec_rel, omode);
+ 2300|     75|        goto open_failed;
+ 2301|     75|    }
+ 2302|      0|#endif
+ 2303|       |#if WITH_JAIL
+ 2304|       |    {
+ 2305|       |        int parent = jail_root;
+ 2306|       |        const char *openname = filename;
+ 2307|       |        struct open_how how;
+ 2308|       |        memset(&how, 0, sizeof how);
+ 2309|       |
+ 2310|       |        if (parent != AT_FDCWD)
+ 2311|       |            how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+ 2312|       |
+ 2313|       |        if (unlinkable) {
+ 2314|       |            size_t filename_len = strlen(filename);
+ 2315|       |            size_t dirname_len;
+ 2316|       |            struct unlink_info *uli;
+ 2317|       |            const char *p;
+ 2318|       |
+ 2319|       |            /*
+ 2320|       |             * This is messy because of the lack of an unlinkat2()
+ 2321|       |             * system call, so if a file is created it might be necessary
+ 2322|       |             * to have a directory file descriptor by which to unlink it...
+ 2323|       |             */
+ 2324|       |            how.flags = O_DIRECTORY | O_PATH;
+ 2325|       |
+ 2326|       |            unlink_info = uli = xmalloc(sizeof *uli + filename_len + 2);
+ 2327|       |
+ 2328|       |            p = strrchr(filename, '/');
+ 2329|       |            p = p ? p+1 : filename; /* First character in the filename */
+ 2330|       |            dirname_len = p - filename;
+ 2331|       |            memcpy(uli->dirname, filename, dirname_len);
+ 2332|       |            uli->dirname[dirname_len] = '\0';
+ 2333|       |            uli->filename = uli->dirname + dirname_len + 1;
+ 2334|       |            memcpy(uli->filename, p, filename_len - dirname_len + 1);
+ 2335|       |
+ 2336|       |            uli->parent = parent;
+ 2337|       |            if (dirname_len) {
+ 2338|       |                parent = openat2(parent, uli->dirname, &how, sizeof how);
+ 2339|       |                if (parent < 0)
+ 2340|       |                    goto open_failed;
+ 2341|       |                uli->parent = parent;
+ 2342|       |            }
+ 2343|       |
+ 2344|       |            openname = uli->filename;
+ 2345|       |        }
+ 2346|       |
+ 2347|       |        how.flags   = omode;
+ 2348|       |        how.mode    = (omode & O_CREAT) ? 0666 : 0;
+ 2349|       |        fd = openat2(parent, openname, &how, sizeof how);
+ 2350|       |    }
+ 2351|       |#else
+ 2352|      0|    {
+ 2353|      0|        if (unlinkable)
+ 2354|      0|            unlink_info = xstrdup(filename);
+ 2355|       |
+ 2356|      0|        fd = open(filename, omode, 0666);
+ 2357|      0|    }
+ 2358|      0|#endif
+ 2359|     75|open_failed:
+ 2360|     75|    if (fd < 0)
+ 2361|     33|        fd = -errno;
+ 2362|     75|    xfree(fnbuf);
+ 2363|     75|    if (fd < 0) {
+ 2364|     33|        xdelete(unlink_info);
+ 2365|     33|        return fd;
+ 2366|     33|    }
+ 2367|       |
+ 2368|     42|    if (fstat(fd, &stbuf) < 0)
+ 2369|      0|        exit(EX_OSERR);         /* This shouldn't happen */
+ 2370|       |
+ 2371|       |    /* A duplicate RRQ or (worse!) WRQ packet could really cause havoc... */
+ 2372|     42|    if (lock_file(fd, !is_read))
+ 2373|      0|	exit(0);                /* Assume a transfer is already underway */
+ 2374|       |
+ 2375|     42|    if (is_read) {
+ 2376|     42|        if (!dopt.unixperms && (stbuf.st_mode & (S_IREAD >> 6)) == 0) {
+ 2377|      0|            close(fd);
+ 2378|      0|            *errmsg = "File must have global read permissions";
+ 2379|      0|            return (EACCESS);
+ 2380|      0|        }
+ 2381|     42|        tsize.size = stbuf.st_size;
+ 2382|       |        /* We don't know the tsize if conversion is needed */
+ 2383|     42|        tsize.mode = pf->f_convert ? TSIZE_NAK : TSIZE_READ;
+ 2384|     42|    } else {
+ 2385|      0|        if (!dopt.unixperms) {
+ 2386|      0|            if ((stbuf.st_mode & (S_IWRITE >> 6)) == 0) {
+ 2387|      0|                close(fd);
+ 2388|      0|                *errmsg = "File must have global write permissions";
+ 2389|      0|                return (EACCESS);
+ 2390|      0|            }
+ 2391|      0|        }
+ 2392|       |
+ 2393|      0|#ifdef HAVE_FTRUNCATE
+ 2394|       |	/* We didn't get to truncate the file at open() time */
+ 2395|      0|	if (ftruncate(fd, (off_t) 0)) {
+ 2396|      0|	  close(fd);
+ 2397|      0|	  *errmsg = "Cannot reset file size";
+ 2398|      0|	  return (EACCESS);
+ 2399|      0|	}
+ 2400|      0|#endif
+ 2401|      0|        tsize.mode = TSIZE_WRITE;
+ 2402|      0|    }
+ 2403|       |
+ 2404|     42|    stdio_mode[0] = is_read ? 'r' : 'w';
+ 2405|     42|    stdio_mode[1] = (pf->f_convert) ? 't' : 'b';
+ 2406|     42|    stdio_mode[2] = '\0';
+ 2407|       |
+ 2408|     42|    file = fdopen(fd, stdio_mode);
+ 2409|     42|    if (file == NULL)
+ 2410|      0|        exit(EX_OSERR);         /* Internal error */
+ 2411|       |
+ 2412|     42|    return (0);
+ 2413|     42|}
+ 2414|       |
+ 2415|       |/*
+ 2416|       | * Send the requested file.
+ 2417|       | */
+ 2418|       |static void tftp_sendfile(const struct formats *pf, struct tftphdr *oap,
+ 2419|       |                          int oacklen, const char *filename)
+ 2420|     42|{
+ 2421|     42|    struct tftphdr ack;         /* ack packet */
+ 2422|     42|    uint16_t ap_opcode, ap_block;
+ 2423|     42|    uintmax_t r_timeout;
+ 2424|     42|    int n;
+ 2425|     42|    struct daemon_xfer_context context;
+ 2426|     42|    struct tftp_xfer xfer;
+ 2427|     42|    struct tftp_xfer_result result;
+ 2428|     42|    struct tftp_io * volatile io = NULL;
+ 2429|       |
+ 2430|     42|    if (oap) {
+ 2431|     42|        timeout = rexmtval;
+ 2432|     42|        (void)sigsetjmp(timeoutbuf, 1);
+ 2433|     54|    send_oack:
+ 2434|     54|        r_timeout = timeout;
+ 2435|     54|        if (send(peer, oap, oacklen, 0) != oacklen) {
+ 2436|      0|            tftpd_log(LOG_WARNING, "tftpd: oack: %s\n", strerror(errno));
+ 2437|      0|            goto out;
+ 2438|      0|        }
+ 2439|     54|        for (;;) {
+ 2440|     54|            n = peer_recv(&ack, sizeof ack, &r_timeout);
+ 2441|     54|            if (n < 0) {
+ 2442|      9|                tftpd_log(LOG_WARNING, "tftpd: read: %s", strerror(errno));
+ 2443|      9|                goto out;
+ 2444|      9|            }
+ 2445|       |
+ 2446|     45|            if (n < 2)
+ 2447|      0|                continue;
+ 2448|       |
+ 2449|     45|            ap_opcode = ntohs(ack.th_opcode);
+ 2450|     45|            ap_block  = ntohs(ack.th_block);
+ 2451|       |
+ 2452|     45|            if (ap_opcode == ERROR) {
+ 2453|      0|                tftpd_log(LOG_WARNING,
+ 2454|      0|                          "%s: client rejected negotiated options", from_str);
+ 2455|      0|                goto out;
+ 2456|     45|            } else if (n >= 4 && ap_opcode == ACK) {
+ 2457|     36|                if (ap_block == 0)
+ 2458|     33|                    break;
+ 2459|      3|                else
+ 2460|      3|                    goto send_oack;
+ 2461|     36|            }
+ 2462|     45|        }
+ 2463|     54|    }
+ 2464|       |
+ 2465|     42|    xfree(oap);
+ 2466|     42|#ifdef HAVE_STFTP
+ 2467|     42|    if (sec.active)
+ 2468|     33|        sec_proven();
+ 2469|     42|#endif
+ 2470|       |
+ 2471|     42|    io = tftp_io_reader_start(file, pf->f_convert, windowsize,
+ 2472|     42|                              io_ring_slots(), segsize, io_is_threaded());
+ 2473|     42|    if (!io) {
+ 2474|      0|        nak(-errno, NULL);
+ 2475|      0|        goto out;
+ 2476|      0|    }
+ 2477|       |
+ 2478|     42|    xfer.blocksize = segsize;
+ 2479|     42|    xfer.windowsize = windowsize;
+ 2480|     42|    xfer.max_bytes = UINTMAX_MAX;
+ 2481|     42|    xfer.rollover = rollover_val;
+ 2482|     42|    xfer.resend_oack = false;
+ 2483|     42|    xfer.control = &ack;
+ 2484|     42|    xfer.control_size = sizeof ack;
+ 2485|     42|    xfer.context = &context;
+ 2486|     42|    xfer.ops = &daemon_xfer_ops;
+ 2487|     42|    xfer.io_context = io;
+ 2488|     42|    xfer.io_ops = &tftp_io_xfer_ops;
+ 2489|     42|    tftp_xfer_send(&xfer, &result);
+ 2490|       |
+ 2491|     42|    switch (result.status) {
+ 2492|      0|    case TFTP_XFER_READ_ERROR:
+ 2493|      0|        nak(-result.error, NULL);
+ 2494|      0|        break;
+ 2495|      0|    case TFTP_XFER_SEND_ERROR:
+ 2496|      0|        errno = result.error;
+ 2497|      0|        tftpd_log(LOG_WARNING, "%s: write: %s", from_str, strerror(errno));
+ 2498|      0|        break;
+ 2499|     32|    case TFTP_XFER_RECV_ERROR:
+ 2500|     32|        errno = result.error;
+ 2501|     32|        tftpd_log(LOG_WARNING, "%s: read(ack): %s", from_str, strerror(errno));
+ 2502|     32|        break;
+ 2503|      1|    case TFTP_XFER_OK:
+ 2504|      1|        tftpd_log(LOG_NOTICE, "%s: read completed: %s", from_str, filename);
+ 2505|      1|        break;
+ 2506|      0|    default:
+ 2507|      0|        break;
+ 2508|     42|    }
+ 2509|       |
+ 2510|     42|  out:
+ 2511|     42|    tftp_io_stop(io);
+ 2512|     42|    io = NULL;
+ 2513|     42|    (void)fclose(file);
+ 2514|     42|    file = NULL;
+ 2515|     42|}
+ 2516|       |
+ 2517|       |/*
+ 2518|       | * Receive a file.
+ 2519|       | */
+ 2520|       |static void discard_upload(void)
+ 2521|      0|{
+ 2522|      0|    if (!dopt.cancreate) {
+ 2523|      0|        int fd = fileno(file);
+ 2524|      0|        if (fflush(file))
+ 2525|      0|            tftpd_log(LOG_WARNING, "%s: error flushing partial upload: %s",
+ 2526|      0|                      from_str, strerror(errno));
+ 2527|      0|        if (ftruncate(fd, 0))
+ 2528|      0|            tftpd_log(LOG_WARNING, "%s: error truncating partial upload: %s",
+ 2529|      0|                      from_str, strerror(errno));
+ 2530|      0|    }
+ 2531|       |
+ 2532|      0|    if (fclose(file))
+ 2533|      0|        tftpd_log(LOG_WARNING, "%s: error closing partial upload: %s",
+ 2534|      0|                  from_str, strerror(errno));
+ 2535|      0|    file = NULL;
+ 2536|       |
+ 2537|      0|    if (dopt.cancreate) {
+ 2538|       |#if WITH_JAIL
+ 2539|       |        if (unlinkat(unlink_info->parent, unlink_info->filename, 0)) {
+ 2540|       |            tftpd_log(LOG_WARNING, "%s: error removing partial upload %s%s%s: %s",
+ 2541|       |                      from_str,
+ 2542|       |                      unlink_info->dirname,
+ 2543|       |                      unlink_info->dirname[0] ? "/" : "",
+ 2544|       |                      unlink_info->filename, strerror(errno));
+ 2545|       |        }
+ 2546|       |#else
+ 2547|      0|        if (unlink(unlink_info)) {
+ 2548|      0|            tftpd_log(LOG_WARNING, "%s: error removing partial upload %s: %s",
+ 2549|      0|                      from_str, unlink_info, strerror(errno));
+ 2550|      0|        }
+ 2551|      0|#endif
+ 2552|      0|    }
+ 2553|      0|}
+ 2554|       |
+ 2555|       |static void commit_upload(void)
+ 2556|      0|{
+ 2557|      0|    if (fclose(file))
+ 2558|      0|        tftpd_log(LOG_WARNING, "%s: error closing uploaded file: %s",
+ 2559|      0|                  from_str, strerror(errno));
+ 2560|      0|    file = NULL;
+ 2561|      0|}
+ 2562|       |
+ 2563|       |static void unlink_info_cleanup(void)
+ 2564|      0|{
+ 2565|      0|    if (!unlink_info)
+ 2566|      0|        return;
+ 2567|       |
+ 2568|       |#if WITH_JAIL
+ 2569|       |    if (unlink_info->parent != jail_root)
+ 2570|       |        close(unlink_info->parent);
+ 2571|       |#endif
+ 2572|       |
+ 2573|      0|    xdelete(unlink_info);
+ 2574|      0|}
+ 2575|       |
+ 2576|       |static void tftp_recvfile(const struct formats *pf,
+ 2577|       |                          struct tftphdr *oack, int oacklen,
+ 2578|       |                          const char *filename, uintmax_t max_upload)
+ 2579|      0|{
+ 2580|      0|    struct daemon_xfer_context context;
+ 2581|      0|    struct tftp_xfer xfer;
+ 2582|      0|    struct tftp_xfer_result result;
+ 2583|      0|    struct tftphdr *initial_reply;
+ 2584|      0|    int initial_reply_len;
+ 2585|      0|    struct tftp_io * volatile io = NULL;
+ 2586|      0|    struct tftphdr *datapkt;
+ 2587|      0|    size_t datapktsize;
+ 2588|       |
+ 2589|      0|    result.status = TFTP_XFER_WRITE_ERROR;
+ 2590|       |
+ 2591|      0|    if (oack) {
+ 2592|      0|        initial_reply = oack;
+ 2593|      0|        initial_reply_len = oacklen;
+ 2594|      0|    } else {
+ 2595|       |        /* No OACK */
+ 2596|      0|        initial_reply = xmalloc(4);
+ 2597|      0|        initial_reply->th_opcode = htons(ACK);
+ 2598|      0|        initial_reply->th_block = 0;
+ 2599|      0|        initial_reply_len = 4;
+ 2600|      0|    }
+ 2601|       |
+ 2602|      0|    io = tftp_io_writer_start(file, pf->f_convert, io_ring_slots(), segsize,
+ 2603|      0|                              io_is_threaded());
+ 2604|      0|    if (!io) {
+ 2605|      0|        nak(-errno, NULL);
+ 2606|      0|        goto out;
+ 2607|      0|    }
+ 2608|       |
+ 2609|      0|    xfer.blocksize = segsize;
+ 2610|      0|    xfer.windowsize = windowsize;
+ 2611|      0|    xfer.max_bytes = max_upload;
+ 2612|      0|    xfer.rollover = rollover_val;
+ 2613|      0|    xfer.resend_oack = false;
+ 2614|      0|    xfer.control = NULL;
+ 2615|      0|    xfer.control_size = 0;
+ 2616|      0|    xfer.context = &context;
+ 2617|      0|    xfer.ops = &daemon_xfer_ops;
+ 2618|      0|    xfer.io_context = io;
+ 2619|      0|    xfer.io_ops = &tftp_io_xfer_ops;
+ 2620|       |
+ 2621|      0|    datapktsize = xfer.blocksize + 4;
+ 2622|      0|    datapkt = xmalloc(datapktsize);
+ 2623|       |
+ 2624|      0|    tftp_xfer_recv(&xfer, datapkt, datapktsize,
+ 2625|      0|                   &initial_reply, initial_reply_len, NULL, 0, &result);
+ 2626|       |
+ 2627|      0|    xfree(datapkt);
+ 2628|       |
+ 2629|      0|    switch (result.status) {
+ 2630|      0|    case TFTP_XFER_BAD_DATA:
+ 2631|      0|        nak(EBADOP, "data packet too large");
+ 2632|      0|        break;
+ 2633|      0|    case TFTP_XFER_SIZE_EXCEEDED:
+ 2634|      0|        nak(EACCESS, "upload exceeds maximum size");
+ 2635|      0|        break;
+ 2636|      0|    case TFTP_XFER_WRITE_ERROR:
+ 2637|      0|        nak(-result.error, NULL);
+ 2638|      0|        break;
+ 2639|      0|    case TFTP_XFER_SEND_ERROR:
+ 2640|      0|        errno = result.error;
+ 2641|      0|        tftpd_log(LOG_WARNING, "%s: write(ack): %s", from_str, strerror(errno));
+ 2642|      0|        break;
+ 2643|      0|    case TFTP_XFER_RECV_ERROR:
+ 2644|      0|        errno = result.error;
+ 2645|      0|        tftpd_log(LOG_WARNING, "%s: read: %s", from_str, strerror(errno));
+ 2646|      0|        break;
+ 2647|      0|    case TFTP_XFER_OK:
+ 2648|      0|        tftpd_log(LOG_NOTICE, "%s: write completed: %s", from_str, filename);
+ 2649|      0|        break;
+ 2650|      0|    default:
+ 2651|      0|        break;
+ 2652|      0|    }
+ 2653|       |
+ 2654|      0|    tftp_io_stop(io);
+ 2655|      0|    io = NULL;
+ 2656|       |
+ 2657|      0|out:
+ 2658|      0|    if (result.status != TFTP_XFER_OK) {
+ 2659|      0|        discard_upload();
+ 2660|      0|    } else {
+ 2661|      0|        commit_upload();
+ 2662|      0|        daemon_xfer_dally(result.last_block);
+ 2663|      0|    }
+ 2664|       |
+ 2665|      0|    unlink_info_cleanup();
+ 2666|      0|}
+ 2667|       |
+ 2668|       |/*
+ 2669|       | * Send a nak packet (error message).
+ 2670|       | * Error code passed in is one of the
+ 2671|       | * standard TFTP codes, or a negative
+ 2672|       | * errno.
+ 2673|       | */
+ 2674|       |static void nak(int error, const char *msg)
+ 2675|    487|{
+ 2676|    487|    struct tftphdr *tp;
+ 2677|    487|    int length;
+ 2678|       |
+ 2679|    487|    msg = error_msg(error);
+ 2680|    487|    length = strlen(msg) + 1;
+ 2681|    487|    tp = xmalloc(length + 4);
+ 2682|       |
+ 2683|       |    /* Convert negative errno to TFTP error codes */
+ 2684|    487|    switch (error) {
+ 2685|     35|    case -ENOENT:
+ 2686|     45|    case -ENOTDIR:
+ 2687|     45|    case -EPERM:
+ 2688|     45|        error = ENOTFOUND;
+ 2689|     45|        break;
+ 2690|      0|    case -ENOSPC:
+ 2691|      0|        error = ENOSPACE;
+ 2692|      0|        break;
+ 2693|      0|    case -EEXIST:
+ 2694|      0|        error = EEXISTS;
+ 2695|      0|        break;
+ 2696|    442|    default:
+ 2697|    442|        if (error < 0 || !*msg)
+ 2698|      9|            error = EUNDEF;
+ 2699|    442|        break;
+ 2700|    487|    }
+ 2701|       |
+ 2702|    487|    tp->th_opcode = htons(ERROR);
+ 2703|    487|    tp->th_code   = htons(error);
+ 2704|    487|    memcpy(tp->th_msg, msg, length);
+ 2705|    487|    length += 4;                /* Add space for header */
+ 2706|       |
+ 2707|    487|    if (dopt.verbosity >= 2) {
+ 2708|      0|        tftpd_log(LOG_INFO, "%s: sending ERROR %d: %s)",
+ 2709|      0|                  from_str, error, tp->th_msg);
+ 2710|      0|    }
+ 2711|       |
+ 2712|    487|#ifdef HAVE_STFTP
+ 2713|    487|    if (sec_pending) {
+ 2714|    474|        sec_nak_pending(tp, length);
+ 2715|    474|        xfree(tp);
+ 2716|    474|        return;
+ 2717|    474|    }
+ 2718|     13|#endif
+ 2719|     13|    if (peer_send(tp, length) != length)
+ 2720|      0|        tftpd_log(LOG_WARNING, "%s: sending ERROR failed: %s",
+ 2721|      0|                  from_str, strerror(errno));
+ 2722|       |
+ 2723|     13|    xfree(tp);
+ 2724|     13|}
+ 2725|       |
+ 2726|       |#ifdef HAVE_STFTP
+ 2727|       |/* --- S-TFTP server side --- */
+ 2728|       |
+ 2729|       |static uintmax_t sec_saved_maxtimeout;
+ 2730|       |static char *sec_path;          /* confined path of this request */
+ 2731|       |
+ 2732|       |static void sec_cleanup(void)
+ 2733|    574|{
+ 2734|    574|    stftp_end(&sec);
+ 2735|    574|}
+ 2736|       |
+ 2737|       |static size_t sec_key_index;
+ 2738|       |
+ 2739|       |/* At most one line per second, so that a flood cannot fill the log */
+ 2740|       |static void sec_log_reject(const char *why)
+ 2741|   456k|{
+ 2742|   456k|    static time_t last;
+ 2743|   456k|    static unsigned long skipped;
+ 2744|   456k|    time_t now = time(NULL);
+ 2745|       |
+ 2746|   456k|    if (now == last) {
+ 2747|   425k|        skipped++;
+ 2748|   425k|        return;
+ 2749|   425k|    }
+ 2750|  30.1k|    tftpd_log(LOG_WARNING, "rejected request: %s (%lu more not logged)",
+ 2751|  30.1k|              why, skipped);
+ 2752|  30.1k|    last = now;
+ 2753|  30.1k|    skipped = 0;
+ 2754|  30.1k|}
+ 2755|       |
+ 2756|       |/*
+ 2757|       | * Runs in the listener, before fork(): form, key identifier and tag only
+ 2758|       | * (no X25519). A plain request gets a short ERROR; a forged one, nothing.
+ 2759|       | */
+ 2760|       |static bool sec_screen(const struct tftphdr *tp, int size, int fd,
+ 2761|       |                       const union sock_addr *peeraddr)
+ 2762|   775k|{
+ 2763|   775k|    static const char refuse[] = "\0\5\0\2secure TFTP required";
+ 2764|   775k|    const char *cp = (const char *)&tp->th_stuff;
+ 2765|   775k|    const char *end = (const char *)tp + size;
+ 2766|   775k|    const char *f[4];
+ 2767|   775k|    const struct stftp_key *k;
+ 2768|   775k|    int i;
+ 2769|       |
+ 2770|  3.69M|    for (i = 0; i < 4; i++) {
+ 2771|  3.01M|        const char *nul = cp < end ? memchr(cp, '\0', end - cp) : NULL;
+ 2772|       |
+ 2773|  3.01M|        if (!nul)
+ 2774|  97.9k|            break;
+ 2775|  2.92M|        f[i] = cp;
+ 2776|  2.92M|        cp = nul + 1;
+ 2777|  2.92M|    }
+ 2778|   775k|    if (i != 4 || cp != end || *f[0] || !ascii_strcaseeq(f[1], "octet") ||
+ 2779|   775k|        strcmp(f[2], "stftp")) {
+ 2780|   374k|        (void)sendto(fd, refuse, sizeof refuse, 0, &peeraddr->sa,
+ 2781|   374k|                     SOCKLEN(peeraddr));
+ 2782|   374k|        sec_log_reject("not a secure request");
+ 2783|   374k|        return false;
+ 2784|   374k|    }
+ 2785|       |
+ 2786|   400k|    k = stftp_server_request(&sec_hs, &sec_keys, ntohs(tp->th_opcode), f[3],
+ 2787|   400k|                             sec_p1, &sec_p1len);
+ 2788|   400k|    if (!k || !sec_p1len || sec_p1[sec_p1len - 1]) {
+ 2789|  81.3k|        sec_log_reject("authentication failed");
+ 2790|  81.3k|        return false;
+ 2791|  81.3k|    }
+ 2792|   319k|    sec_key_index = k - sec_keys.keys;
+ 2793|   319k|    stftpd_slot_reserve(sec_key_index);
+ 2794|   319k|    return true;
+ 2795|   400k|}
+ 2796|       |
+ 2797|       |/* In the worker: take over the slot and keep only this device's key */
+ 2798|       |static void sec_accept(void)
+ 2799|    574|{
+ 2800|    574|    const struct stftp_key *k = &sec_keys.keys[sec_key_index];
+ 2801|       |
+ 2802|    574|    if (stftpd_slot_register())
+ 2803|      0|        exit(0);                /* evicted by a newer request */
+ 2804|       |
+ 2805|    574|    atexit(sec_cleanup);
+ 2806|    574|    sec_dev = *k;
+ 2807|    574|    sec_dev.dir = xstrdup(k->dir);
+ 2808|    574|    stftp_free_keys(&sec_keys);
+ 2809|    574|    sec_pending = true;
+ 2810|    574|}
+ 2811|       |
+ 2812|       |/* Complete the handshake; returns the OACK packet carrying msg2 */
+ 2813|       |static struct tftphdr *sec_oack(const uint8_t *p2, size_t p2len,
+ 2814|       |                                size_t *oacklen)
+ 2815|    574|{
+ 2816|    574|    char value[STFTP_MAX_VALUE];
+ 2817|    574|    struct tftphdr *tp;
+ 2818|    574|    char *p;
+ 2819|       |
+ 2820|    574|    if (stftp_server_reply(&sec_hs, p2, p2len, value, &sec))
+ 2821|      0|        return NULL;
+ 2822|    574|    sec_pending = false;
+ 2823|    574|    stftp_wipe(sec_dev.psk, sizeof sec_dev.psk);
+ 2824|       |
+ 2825|    574|    tp = xmalloc(2 + sizeof "stftp" + strlen(value) + 1);
+ 2826|    574|    tp->th_opcode = htons(OACK);
+ 2827|    574|    p = mempcpy(tp->th_stuff, "stftp", sizeof "stftp");
+ 2828|    574|    p = mempcpy(p, value, strlen(value) + 1);
+ 2829|    574|    *oacklen = p - (char *)tp;
+ 2830|       |
+ 2831|       |    /* The client has 15 s to prove it holds the key */
+ 2832|    574|    sec_saved_maxtimeout = maxtimeout;
+ 2833|    574|    maxtimeout = (uintmax_t)STFTPD_HALF_OPEN * USEC_PER_SEC;
+ 2834|    574|    return tp;
+ 2835|    574|}
+ 2836|       |
+ 2837|       |static void sec_proven(void)
+ 2838|    429|{
+ 2839|    429|    stftpd_slot_release();
+ 2840|    429|    maxtimeout = sec_saved_maxtimeout;
+ 2841|    429|    timeout = rexmtval;
+ 2842|    429|}
+ 2843|       |
+ 2844|       |/*
+ 2845|       | * An error found before the OACK. Answer the handshake exactly as for a
+ 2846|       | * good request, and disclose the error only once the client has proven
+ 2847|       | * that it holds the key: the error code travels in clear, so sending it
+ 2848|       | * earlier would let a replayed request probe for files and rights.
+ 2849|       | */
+ 2850|       |static void sec_nak_pending(struct tftphdr *err, int length)
+ 2851|    474|{
+ 2852|    474|    struct tftphdr *oack;
+ 2853|    474|    struct tftphdr reply;
+ 2854|    474|    size_t oacklen;
+ 2855|    474|    uintmax_t wait;
+ 2856|    474|    uint16_t want = sec_is_write ? DATA : ACK;
+ 2857|    474|    uint16_t block = sec_is_write ? 1 : 0;
+ 2858|    474|    int n;
+ 2859|       |
+ 2860|    474|    oack = sec_oack((const uint8_t *)"", 0, &oacklen);
+ 2861|    474|    if (!oack)
+ 2862|      0|        exit(0);
+ 2863|       |
+ 2864|    474|    timeout = rexmtval;
+ 2865|    474|    timeout_quit = false;
+ 2866|    474|    (void)sigsetjmp(timeoutbuf, 1);
+ 2867|    474|    if (send(peer, oack, oacklen, 0) != (ssize_t)oacklen)
+ 2868|      0|        exit(0);
+ 2869|    474|    wait = timeout;
+ 2870|    622|    for (;;) {
+ 2871|    622|        n = peer_recv(&reply, sizeof reply, &wait);
+ 2872|    622|        if (n < 0 || (n >= 2 && ntohs(reply.th_opcode) == ERROR))
+ 2873|    122|            exit(0);
+ 2874|    500|        if (n >= 4 && ntohs(reply.th_opcode) == want &&
+ 2875|    500|            ntohs(reply.th_block) == block)
+ 2876|    352|            break;
+ 2877|    500|    }
+ 2878|    352|    sec_proven();
+ 2879|    352|    if (peer_send(err, length) != length)
+ 2880|      0|        exit(0);
+ 2881|       |
+ 2882|       |    /* Repeat it once if the client has not seen it */
+ 2883|    352|    wait = rexmtval;
+ 2884|    352|    timeout_quit = true;
+ 2885|    352|    if (peer_recv(&reply, sizeof reply, &wait) > 0)
+ 2886|     65|        (void)peer_send(err, length);
+ 2887|    352|    exit(0);
+ 2888|    352|}
+ 2889|       |
+ 2890|       |/* Place the requested name inside the device directory */
+ 2891|       |static char *sec_confine(const char *name)
+ 2892|    277|{
+ 2893|    277|    const char *p, *dir = sec_dev.dir;
+ 2894|    277|    size_t n;
+ 2895|       |
+ 2896|    293|    while (*name == '/')
+ 2897|     16|        name++;
+ 2898|    277|    if (!*name)
+ 2899|      0|        return NULL;
+ 2900|    562|    for (p = name; *p; p += n + (p[n] == '/')) {
+ 2901|    342|        n = strcspn(p, "/");
+ 2902|    342|        if ((n == 2 && !memcmp(p, "..", 2)) || (!p[n] && !n))
+ 2903|     57|            return NULL;
+ 2904|    342|    }
+ 2905|    220|    if (name[strlen(name) - 1] == '/')
+ 2906|     29|        return NULL;
+ 2907|    191|    xasprintf(&sec_path, "%s%s%s", dir,
+ 2908|    191|              dir[strlen(dir) - 1] == '/' ? "" : "/", name);
+ 2909|    191|    sec_rel = sec_path + strlen(sec_path) - strlen(name);
+ 2910|    191|    return sec_path;
+ 2911|    220|}
+ 2912|       |
+ 2913|       |/*
+ 2914|       | * Uploads: nothing may be created or changed before the client is proven,
+ 2915|       | * so only check here. The data goes to a temporary file, renamed on success.
+ 2916|       | */
+ 2917|       |static int up_dir = -1;
+ 2918|       |static const char *up_name;
+ 2919|       |static char up_tmp[64];
+ 2920|       |static mode_t up_mode;
+ 2921|       |static bool up_exists, up_created;
+ 2922|       |
+ 2923|       |static int sec_open_dir(const char *path)
+ 2924|    154|{
+ 2925|       |#if WITH_JAIL
+ 2926|       |    struct open_how how;
+ 2927|       |
+ 2928|       |    memset(&how, 0, sizeof how);
+ 2929|       |    how.flags = O_DIRECTORY | O_PATH;
+ 2930|       |    if (jail_root != AT_FDCWD)
+ 2931|       |        how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+ 2932|       |    return openat2(jail_root, path, &how, sizeof how);
+ 2933|       |#else
+ 2934|    154|    return open(path, O_RDONLY | O_DIRECTORY);
+ 2935|    154|#endif
+ 2936|    154|}
+ 2937|       |
+ 2938|       |/* One path component at a time, following no symbolic link at all */
+ 2939|       |static int sec_walk(int dir, const char *rel, int flags)
+ 2940|      0|{
+ 2941|      0|    char *path = xstrdup(rel), *p = path, *slash;
+ 2942|      0|    int fd = -1, at = dup(dir), err;
+ 2943|       |
+ 2944|      0|    while (at >= 0 && (slash = strchr(p, '/'))) {
+ 2945|      0|        *slash = '\0';
+ 2946|      0|        if (*p) {
+ 2947|      0|            fd = openat(at, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+ 2948|      0|            err = errno;
+ 2949|      0|            close(at);
+ 2950|      0|            errno = err;
+ 2951|      0|            at = fd;
+ 2952|      0|        }
+ 2953|      0|        p = slash + 1;
+ 2954|      0|    }
+ 2955|      0|    fd = at < 0 ? -1 : openat(at, p, flags | O_NOFOLLOW);
+ 2956|      0|    err = errno;
+ 2957|      0|    if (at >= 0)
+ 2958|      0|        close(at);
+ 2959|      0|    xfree(path);
+ 2960|      0|    errno = err;
+ 2961|      0|    return fd;
+ 2962|      0|}
+ 2963|       |
+ 2964|       |/*
+ 2965|       | * Open a path below the device directory. No symbolic link may lead out of
+ 2966|       | * it: openat2() resolves them as if it were the root; without openat2()
+ 2967|       | * they are refused altogether. Returns a descriptor, or -1 with errno set.
+ 2968|       | */
+ 2969|       |static int sec_open_beneath(const char *rel, int flags)
+ 2970|    154|{
+ 2971|    154|    int dir = sec_open_dir(sec_dev.dir);
+ 2972|    154|    int fd = -1, err;
+ 2973|       |
+ 2974|    154|    if (dir < 0)
+ 2975|      0|        return -1;
+ 2976|    154|    errno = ENOSYS;
+ 2977|    154|#ifdef SEC_HAVE_OPENAT2
+ 2978|    154|    {
+ 2979|    154|        struct open_how how;
+ 2980|       |
+ 2981|    154|        memset(&how, 0, sizeof how);
+ 2982|    154|        how.flags = flags;
+ 2983|    154|        how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+ 2984|    154|        fd = syscall(SYS_openat2, dir, rel, &how, sizeof how);
+ 2985|    154|    }
+ 2986|    154|#endif
+ 2987|    154|    if (fd < 0 && errno == ENOSYS)
+ 2988|      0|        fd = sec_walk(dir, rel, flags);
+ 2989|    154|    err = errno;
+ 2990|    154|    close(dir);
+ 2991|    154|    errno = err;
+ 2992|    154|    return fd;
+ 2993|    154|}
+ 2994|       |
+ 2995|       |static int sec_check_upload(const char *filename, int mode,
+ 2996|       |                            const struct formats *pf, const char **errmsg)
+ 2997|     96|{
+ 2998|     96|    struct stat st;
+ 2999|     96|    char *dirpart, *slash;
+ 3000|     96|    const char *const **dirp;
+ 3001|       |
+ 3002|     96|    (void)mode;
+ 3003|     96|    (void)pf;
+ 3004|     96|    *errmsg = NULL;
+ 3005|     96|    tsize.mode = TSIZE_WRITE;
+ 3006|       |
+ 3007|     96|    if (dopt.validate) {
+ 3008|     96|        const char **list = parse_path(filename, true);
+ 3009|       |
+ 3010|     96|        if (!list) {
+ 3011|     17|            *errmsg = "Invalid pathname specified";
+ 3012|     17|            return EACCESS;
+ 3013|     17|        }
+ 3014|     79|        for (dirp = dopt.dirs; *dirp; dirp++)
+ 3015|     79|            if (compare_paths(list, *dirp) & 2)
+ 3016|     79|                break;
+ 3017|     79|        if (!*dirp) {
+ 3018|      0|            *errmsg = "Forbidden directory";
+ 3019|      0|            return EACCESS;
+ 3020|      0|        }
+ 3021|     79|        filename = build_path(dopt.path_prefix, list);
+ 3022|     79|        free(list);
+ 3023|     79|    }
+ 3024|       |
+ 3025|     79|    dirpart = xstrdup(sec_rel);
+ 3026|     79|    slash = strrchr(dirpart, '/');
+ 3027|     79|    up_name = xstrdup(slash ? slash + 1 : dirpart);
+ 3028|     79|    if (slash)
+ 3029|     17|        *slash = '\0';
+ 3030|     79|    up_dir = sec_open_beneath(slash ? dirpart : ".", O_PATH | O_DIRECTORY);
+ 3031|     79|    xfree(dirpart);
+ 3032|     79|    if (up_dir < 0)
+ 3033|     17|        return -errno;
+ 3034|       |
+ 3035|     62|    if (!fstatat(up_dir, up_name, &st, AT_SYMLINK_NOFOLLOW)) {
+ 3036|     48|        if (!S_ISREG(st.st_mode) ||
+ 3037|     48|            (!dopt.unixperms && !(st.st_mode & S_IWOTH))) {
+ 3038|      0|            *errmsg = "File must have global write permissions";
+ 3039|      0|            return EACCESS;
+ 3040|      0|        }
+ 3041|     48|        up_exists = true;
+ 3042|     48|        up_mode = st.st_mode & 0777;
+ 3043|     48|    } else if (errno != ENOENT || !dopt.cancreate) {
+ 3044|      4|        return -errno;
+ 3045|      4|    }
+ 3046|     58|    return 0;
+ 3047|     62|}
+ 3048|       |
+ 3049|       |static void sec_discard(void)
+ 3050|     44|{
+ 3051|     44|    if (up_created)
+ 3052|     13|        (void)unlinkat(up_dir, up_tmp, 0);
+ 3053|     44|    up_created = false;
+ 3054|     44|}
+ 3055|       |
+ 3056|       |static bool sec_create_temp(bool convert)
+ 3057|     44|{
+ 3058|     44|    uint8_t r[8];
+ 3059|     44|    int fd;
+ 3060|       |
+ 3061|     44|    if (stftp_random(r, sizeof r))
+ 3062|      0|        return false;
+ 3063|     44|    snprintf(up_tmp, sizeof up_tmp,
+ 3064|     44|             ".stftp-%02x%02x%02x%02x%02x%02x%02x%02x.tmp",
+ 3065|     44|             r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+ 3066|     44|    fd = openat(up_dir, up_tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
+ 3067|     44|    if (fd < 0)
+ 3068|      0|        return false;
+ 3069|     44|    up_created = true;
+ 3070|     44|    atexit(sec_discard);        /* also covers timeouts */
+ 3071|     44|    if (up_exists && fchmod(fd, up_mode))
+ 3072|      0|        tftpd_log(LOG_WARNING, "%s: fchmod: %s", from_str, strerror(errno));
+ 3073|     44|    file = fdopen(fd, convert ? "wt" : "wb");
+ 3074|     44|    return file != NULL;
+ 3075|     44|}
+ 3076|       |
+ 3077|       |/* Rename before the final ACK, so that the ACK means the file is in place */
+ 3078|       |static int sec_write_finish(void *io)
+ 3079|     31|{
+ 3080|     31|    if (tftp_io_xfer_ops.write_finish(io) < 0 || fflush(file) ||
+ 3081|     31|        fsync(fileno(file)) || renameat(up_dir, up_tmp, up_dir, up_name))
+ 3082|      0|        return -1;
+ 3083|     31|    up_created = false;
+ 3084|     31|    return 0;
+ 3085|     31|}
+ 3086|       |
+ 3087|       |static void sec_recvfile(const struct formats *pf, struct tftphdr *oack,
+ 3088|       |                         int oacklen, const char *filename,
+ 3089|       |                         uintmax_t max_upload)
+ 3090|     58|{
+ 3091|     58|    struct daemon_xfer_context context;
+ 3092|     58|    struct tftp_xfer_io_ops io_ops = tftp_io_xfer_ops;
+ 3093|     58|    struct tftp_xfer xfer;
+ 3094|     58|    struct tftp_xfer_result result;
+ 3095|     58|    struct tftphdr *first = xmalloc(segsize + 4);
+ 3096|     58|    struct tftphdr *datapkt = xmalloc(segsize + 4);
+ 3097|     58|    struct tftphdr *none = NULL;
+ 3098|     58|    struct tftp_io *io;
+ 3099|     58|    uintmax_t wait;
+ 3100|     58|    int n;
+ 3101|       |
+ 3102|       |    /* OACK until an authentic DATA 1 arrives */
+ 3103|     58|    timeout = rexmtval;
+ 3104|     58|    (void)sigsetjmp(timeoutbuf, 1);
+ 3105|     58|    if (send(peer, oack, oacklen, 0) != oacklen)
+ 3106|      0|        return;
+ 3107|     58|    wait = timeout;
+ 3108|     81|    for (;;) {
+ 3109|     81|        n = peer_recv(first, segsize + 4, &wait);
+ 3110|     81|        if (n < 0 || (n >= 4 && first->th_opcode == htons(ERROR)))
+ 3111|     14|            return;
+ 3112|     67|        if (n >= 4 && first->th_opcode == htons(DATA) &&
+ 3113|     67|            first->th_block == htons(1))
+ 3114|     44|            break;
+ 3115|     67|    }
+ 3116|     44|    xfree(oack);
+ 3117|     44|    sec_proven();
+ 3118|       |
+ 3119|     44|    if (!sec_create_temp(pf->f_convert)) {
+ 3120|      0|        nak(-errno, NULL);
+ 3121|      0|        return;
+ 3122|      0|    }
+ 3123|     44|    io = tftp_io_writer_start(file, pf->f_convert, io_ring_slots(), segsize,
+ 3124|     44|                              io_is_threaded());
+ 3125|     44|    if (!io) {
+ 3126|      0|        nak(-errno, NULL);
+ 3127|      0|        return;
+ 3128|      0|    }
+ 3129|     44|    io_ops.write_finish = sec_write_finish;
+ 3130|       |
+ 3131|     44|    xzero(xfer);
+ 3132|     44|    xfer.blocksize = segsize;
+ 3133|     44|    xfer.windowsize = windowsize;
+ 3134|     44|    xfer.max_bytes = max_upload;
+ 3135|     44|    xfer.context = &context;
+ 3136|     44|    xfer.ops = &daemon_xfer_ops;
+ 3137|     44|    xfer.io_context = io;
+ 3138|     44|    xfer.io_ops = &io_ops;
+ 3139|     44|    tftp_xfer_recv(&xfer, datapkt, segsize + 4, &none, 0, &first, n, &result);
+ 3140|       |
+ 3141|     44|    switch (result.status) {
+ 3142|     10|    case TFTP_XFER_BAD_DATA:
+ 3143|     10|        nak(EBADOP, "data packet too large");
+ 3144|     10|        break;
+ 3145|      3|    case TFTP_XFER_SIZE_EXCEEDED:
+ 3146|      3|        nak(EACCESS, "upload exceeds maximum size");
+ 3147|      3|        break;
+ 3148|      0|    case TFTP_XFER_WRITE_ERROR:
+ 3149|      0|        nak(-result.error, NULL);
+ 3150|      0|        break;
+ 3151|     31|    default:
+ 3152|     31|        break;
+ 3153|     44|    }
+ 3154|     44|    tftp_io_stop(io);
+ 3155|     44|    (void)fclose(file);
+ 3156|     44|    file = NULL;
+ 3157|     44|    if (result.status == TFTP_XFER_OK) {
+ 3158|     31|        tftpd_log(LOG_NOTICE, "%s: write completed: %s", from_str, filename);
+ 3159|     31|        daemon_xfer_dally(result.last_block);
+ 3160|     31|    }
+ 3161|     44|}
+ 3162|       |#endif /* HAVE_STFTP */
+

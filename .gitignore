@@ -33,3 +33,21 @@
 *.keys
 server.keys
 client.key
+
+# test, fuzz and proof byproducts
+__pycache__/
+*.profraw
+/default.profraw
+/tests/stftp/test-vectors
+/tests/stftp/test-record
+/tests/stftp/test-packets
+/tests/stftp/test-seq
+/fuzz/build/
+/fuzz/fuzz-handshake
+/fuzz/fuzz-record
+/fuzz/fuzz-b64
+/fuzz/fuzz-keyfile
+/fuzz/netfuzz
+/fuzz/results/*/prof/
+/fuzz/results/*/artifacts/*asan*
+/tamarin/logs/*.tmp
