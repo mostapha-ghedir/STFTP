@@ -64,6 +64,17 @@ class Handshake:
     def split(self):                        # (عميل→خادم ، خادم→عميل)
         return hkdf(self.ck, b"", 2)
 
+P2_PAD = 128          # every P2 is zero-padded to this length on the wire
+
+def pad_p2(p2):
+    assert len(p2) <= P2_PAD and (not p2 or (p2[-1] == 0 and (len(p2) == 1 or p2[-2] != 0)))
+    return p2 + bytes(P2_PAD - len(p2))
+
+def unpad_p2(b):
+    assert len(b) == P2_PAD
+    n = len(b.rstrip(b"\0"))
+    return b[:n + 1] if n else b""
+
 def protect(key, opcode, seq, plaintext=b"", code=None):
     assert 0 <= seq < 2**56
     field = code if opcode == ERROR else seq & 0xFFFF

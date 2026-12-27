@@ -23,9 +23,9 @@ for op in (1, 2):
     rq = b"\0" + bytes([op]) + b"\0octet\0stftp\0" + value.encode() + b"\0"
     srv = Handshake(PSK, op, KID, esk=X25519PrivateKey.from_private_bytes(ES))
     assert srv.read_msg1(msg1) == p1
-    msg2 = srv.write_msg2(p2)
+    msg2 = srv.write_msg2(pad_p2(p2))
     oack = b"\0\6stftp\0" + b64(msg2).encode() + b"\0"
-    assert cli.read_msg2(msg2) == p2
+    assert unpad_p2(cli.read_msg2(msg2)) == p2
     kcs, ksc = cli.split()
     assert (kcs, ksc) == tuple(srv.split())
     line("p1_%d" % op, p1); line("p2_%d" % op, p2)

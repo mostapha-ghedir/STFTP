@@ -18,7 +18,7 @@ failed = 0
 def start():
     p = subprocess.Popen([tftpd, "--foreground", "--stderr", "--user", os.popen("id -un").read().strip(),
                           "--create", "--permissive", "--address", "127.0.0.1:%d" % port,
-                          "--key-file", keys, root], stderr=subprocess.DEVNULL)
+                          "--key-file", keys, root], stderr=subprocess.DEVNULL, start_new_session=True)
     time.sleep(0.5)
     return p
 
@@ -45,7 +45,7 @@ for stage, label in enumerate(stages):
             assert r and r[0] == ACK
         if stage == 3:
             s.send(DATA, 5, payload[4 * blk:])       # final block sent, kill before reading the ACK
-        srv.send_signal(signal.SIGKILL); srv.wait()
+        os.killpg(srv.pid, signal.SIGKILL); srv.wait()   # listener and workers, as a crash would
     finally:
         if srv.poll() is None:
             srv.kill(); srv.wait()
@@ -54,7 +54,48 @@ for stage, label in enumerate(stages):
     ok = now == old or (stage == 3 and now == payload)
     check("killed %s: destination is the old file%s" % (label, " (or the complete new one)" if stage == 3 else ""), ok)
     stray = [f for f in os.listdir(root) if f != "kt-target"]
-    print("     leftover files: %s" % (stray or "none"))
+    print("     leftover files after the kill: %s" % (stray or "none"))
+    srv = start()                                     # the restart cleans them up
+    time.sleep(0.5)
+    left = [f for f in os.listdir(root) if f != "kt-target"]
+    check("restart removes the leftover temporary files (%d before, %d after)" % (len(stray), len(left)), not left)
+    srv.kill(); srv.wait()
+
+# only the listener is killed: the worker still holds the transfer and removes its own temporary file on timeout
+open(os.path.join(root, "kt-target"), "wb").write(old)
+srv = start()
+s = Session(port, kid, psk, 2, "kt-target", opts)
+s.send(DATA, 1, payload[:blk]); r = s.recv(1); assert r and r[0] == ACK
+srv.send_signal(signal.SIGKILL); srv.wait()
+t0 = time.time(); gone = None
+while time.time() - t0 < 150 and gone is None:
+    if not [f for f in os.listdir(root) if f.startswith(".stftp-")]:
+        gone = time.time() - t0
+    time.sleep(0.25)
+print("     worker removed its temporary file %s after the listener was killed" % ("in %.1f s" % gone if gone is not None else "NEVER"))
+check("listener killed alone: the orphaned worker cleans up and the old file survives",
+      gone is not None and open(os.path.join(root, "kt-target"), "rb").read() == old)
+subprocess.call(["pkill", "-f", "address 127.0.0.1:%d" % port])
+
+# a second server starting while an upload is running must not remove its temporary file
+open(os.path.join(root, "kt-target"), "wb").write(old)
+srv = start()
+try:
+    s = Session(port, kid, psk, 2, "kt-target", opts)
+    s.send(DATA, 1, payload[:blk]); r = s.recv(1); assert r and r[0] == ACK
+    other = subprocess.Popen([tftpd, "--foreground", "--stderr", "--user", os.popen("id -un").read().strip(),
+                              "--create", "--permissive", "--address", "127.0.0.1:%d" % (port + 1),
+                              "--key-file", keys, root], stderr=subprocess.DEVNULL)
+    time.sleep(0.7)
+    live = [f for f in os.listdir(root) if f.startswith(".stftp-")]
+    check("a second server leaves the temporary file of a running upload alone", len(live) == 1)
+    for n in range(2, 6):
+        s.send(DATA, n, payload[(n - 1) * blk:n * blk]); r = s.recv(n); assert r and r[0] == ACK
+    time.sleep(0.3)
+    check("that upload still completes", open(os.path.join(root, "kt-target"), "rb").read() == payload)
+    other.kill(); other.wait()
+finally:
+    srv.kill(); srv.wait()
 
 # a restarted server serves the old file and accepts a new upload
 open(os.path.join(root, "kt-target"), "wb").write(old)

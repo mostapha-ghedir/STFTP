@@ -14,6 +14,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
     uint8_t p1[STFTP_MAX_P1], p2[STFTP_MAX_P2], q[STFTP_MAX_P1 + 16], r[STFTP_MAX_P2 + 16];
     char value[STFTP_MAX_VALUE], v2[STFTP_MAX_VALUE], *text;
     size_t qn, rn, pl;
+    uint8_t g2[STFTP_P2_PAD];
+    size_t g2n = 0;
     int mode, op;
 
     if (n < 2) return 0;
@@ -21,6 +23,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
     mode = d[0] & 3; op = 1 + ((d[0] >> 2) & 1);
     d += 1; n -= 1;
     text = malloc(n + 1); memcpy(text, d, n); text[n] = 0;
+    /* a well-formed P2: non-empty strings, each ended by a NUL */
+    g2n = n > STFTP_P2_PAD ? STFTP_P2_PAD : n;
+    memcpy(g2, d, g2n);
+    { size_t k; for (k = 0; k < g2n; k++) if (!g2[k] && (k == 0 || !g2[k - 1])) g2[k] = 'z'; }
+    if (g2n) g2[g2n - 1] = 0;
+    if (g2n > 1 && !g2[g2n - 2]) g2[g2n - 2] = 'z';   /* no empty last value */
+    if (g2n == 1) g2n = 0;
 
     if (mode == 0) {
         stftp_server_request(&s, &tab, op, text, q, &qn);
@@ -28,12 +37,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
         pl = n > STFTP_MAX_P1 ? STFTP_MAX_P1 : n;
         REQUIRE(!stftp_client_request(&c, FZ_KID, key.psk, op, d, pl, value));
         if (mode == 1) {
-            size_t l2 = n > STFTP_MAX_P2 ? STFTP_MAX_P2 : n;
+            size_t l2 = g2n;
             REQUIRE(stftp_server_request(&s, &tab, op, value, q, &qn) == &key);
             REQUIRE(qn == pl && !memcmp(q, d, pl));
-            REQUIRE(!stftp_server_reply(&s, d, l2, v2, &ss));
+            REQUIRE(!stftp_server_reply(&s, g2, l2, v2, &ss));
             REQUIRE(!stftp_client_finish(&c, v2, r, &rn, &cs));
-            REQUIRE(rn == l2 && !memcmp(r, d, l2));
+            REQUIRE(rn == l2 && !memcmp(r, g2, l2));
             {   /* the two sessions talk to each other */
                 uint8_t pkt[4 + 8] = { 0, 3, 0, 1, 'f', 'u', 'z', 'z' }, w[64], o[64];
                 int k = stftp_seal(&ss, pkt, sizeof pkt, w, sizeof w);
@@ -54,7 +63,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
             stftp_client_finish(&c2, text, r, &rn, &cs);
             stftp_end(&cs);
             REQUIRE(stftp_server_request(&s, &tab, op, value, q, &qn) == &key);
-            REQUIRE(!stftp_server_reply(&s, d, n > STFTP_MAX_P2 ? STFTP_MAX_P2 : n, v2, &ss));
+            REQUIRE(!stftp_server_reply(&s, g2, g2n, v2, &ss));
             {
                 size_t len = strlen(v2), at = (n ? d[0] : 0) % len;
                 v2[at] = alpha[(strchr(alpha, v2[at]) - alpha + 1 + (n > 1 ? d[1] % 63 : 0)) % 64];

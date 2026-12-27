@@ -25,8 +25,13 @@ All real options are inside P1. Enc is Noise EncryptAndHash (includes 16-byte ta
 ## OACK
 OACK "stftp" value: e_s(32) || Enc(P2)
 
-P2 = (name 0 value 0)*
-All real options are inside P2.
+P2 = (name 0 value 0)* 0*      always exactly 128 bytes on the wire
+All real options are inside P2. The logical P2 is zero-padded to 128 bytes, so
+the OACK has the same length (244 bytes) whatever the file and the granted
+options are. A logical P2 is empty, or ends with the NUL of a non-empty value.
+The receiver requires exactly 128 bytes, then drops the zero padding: the
+logical P2 ends with the NUL following the last non-zero byte. At most 128
+bytes of options can be granted (the server's options need about 108).
 
 ## Records
 DATA/ACK = opcode | block | ciphertext | tag(16)
@@ -92,8 +97,12 @@ cleartext request (which is empty for S-TFTP).
 - A permission or file error found after authentication is sent as one
   encrypted ERROR following the OACK, not as a plain ERROR, and only after
   the client has proven possession of the session keys (ACK 0 or DATA 1).
-- Known limit: the OACK of a failing request carries an empty P2, so its
-  length still differs from a successful one when options were requested.
+- The OACK has a fixed length (P2 padding above), so a replayed request
+  cannot tell an existing file from a missing one by length. Timing is not
+  equalised: the server does more work for a request that opens a file.
+- In secure mode windowsize is at most 64 (STFTP_MAX_WINDOW) on both sides: the
+  sender keeps the sealed records of one window, at most 64 x (blksize + 20)
+  bytes. A client refuses a larger window granted by a server.
 - The kid and P1 tag are verified by the listener before fork(). Invalid
   secure requests get no reply; plain requests get a short ERROR.
 - The client gives up a handshake after waits of 1, 2, 4 and 8 times the

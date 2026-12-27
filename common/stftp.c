@@ -1,16 +1,18 @@
 #include "config.h"
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef STFTP_EMBEDDED
+#include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #ifdef __linux__
 # include <sys/random.h>
 #endif
 #include <arpa/inet.h>
+#endif
 #include "stftp.h"
 #include "crypto/monocypher.h"
 
@@ -27,6 +29,7 @@ void stftp_wipe(void *p, size_t n)
 void (*stftp_test_rng)(void *, size_t);
 #endif
 
+#ifndef STFTP_EMBEDDED          /* firmware supplies stftp_random() and has no key files */
 int stftp_random(void *buf, size_t len)
 {
     uint8_t *p = buf;
@@ -222,6 +225,8 @@ int stftp_load_client_key(const char *path, uint8_t kid[8], uint8_t psk[32])
     return 0;
 }
 
+#endif /* !STFTP_EMBEDDED */
+
 const struct stftp_key *stftp_find_key(const struct stftp_keytab *t,
                                        const uint8_t kid[8])
 {
@@ -352,11 +357,15 @@ int stftp_client_finish(const struct stftp_hs *hs0, const char *value,
 {
     uint8_t msg[STFTP_MAX_P2 + 48], i2r[32], r2i[32];
     struct stftp_hs hs = *hs0;
-    size_t len;
+    size_t len, n;
     int rv = -1;
 
     if (!stftp_b64_decode(value, msg, sizeof msg, &len) &&
-        !stftp_hs_read(&hs, msg, len, p2, p2len)) {
+        !stftp_hs_read(&hs, msg, len, p2, p2len) && *p2len == STFTP_P2_PAD) {
+        /* Drop the padding: the logical P2 ends with the NUL after the last non-zero byte */
+        for (n = STFTP_P2_PAD; n && !p2[n - 1]; n--)
+            ;
+        *p2len = n ? n + 1 : 0;
         stftp_hs_split(&hs, i2r, r2i);
         start_session(s, i2r, r2i);
         crypto_wipe(i2r, 32);
@@ -392,17 +401,25 @@ stftp_server_request(struct stftp_hs *hs, const struct stftp_keytab *t,
 int stftp_server_reply(struct stftp_hs *hs, const uint8_t *p2, size_t p2len,
                        char *value, struct stftp_session *s)
 {
-    uint8_t msg[STFTP_MAX_P2 + 48], e[32], i2r[32], r2i[32], zero[32] = { 0 };
-    uint8_t dh[32];
+    uint8_t msg[STFTP_P2_PAD + 48], e[32], i2r[32], r2i[32], zero[32] = { 0 };
+    uint8_t dh[32], padded[STFTP_P2_PAD] = { 0 };
 
-    if (p2len > STFTP_MAX_P2 || stftp_random(e, 32))
+    /*
+     * The answer always carries STFTP_P2_PAD bytes, so that its length does not
+     * depend on the file or on the options granted. A non-empty P2 must end with
+     * the terminator of a non-empty value, or the padding would be ambiguous.
+     */
+    if (p2len > STFTP_P2_PAD ||
+        (p2len && (p2[p2len - 1] || (p2len > 1 && !p2[p2len - 2]))) ||
+        stftp_random(e, 32))
         return -1;
+    memcpy(padded, p2, p2len);
     crypto_x25519(dh, e, hs->re);
     if (!crypto_verify32(dh, zero))
         return -1;              /* low-order client key */
     crypto_wipe(dh, 32);
-    stftp_hs_write(hs, e, p2, p2len, msg);
-    stftp_b64_encode(msg, p2len + 48, value);
+    stftp_hs_write(hs, e, padded, STFTP_P2_PAD, msg);
+    stftp_b64_encode(msg, STFTP_P2_PAD + 48, value);
     stftp_hs_split(hs, i2r, r2i);
     start_session(s, r2i, i2r);
     crypto_wipe(e, 32);
@@ -544,8 +561,8 @@ struct record {
  * was sent before, else a new one.  The first record of a transfer sets the
  * slot size: no later DATA block is longer, and all ACKs are equal.
  */
-static const uint8_t *sealed_record(struct stftp_session *s,
-                                    const uint8_t *pkt, int len, int *n)
+const uint8_t *stftp_sealed_record(struct stftp_session *s,
+                                   const uint8_t *pkt, int len, int *n)
 {
     unsigned int window = s->window ? s->window : 1;
     struct record *r;
@@ -577,6 +594,7 @@ static const uint8_t *sealed_record(struct stftp_session *s,
     return r->data;
 }
 
+#ifndef STFTP_EMBEDDED
 int stftp_send(struct stftp_session *s, int fd, const void *pkt, int len,
                const struct sockaddr *sa, socklen_t salen)
 {
@@ -598,7 +616,7 @@ int stftp_send(struct stftp_session *s, int fd, const void *pkt, int len,
             p = s->err;
             n = s->err_len;
         } else {
-            p = sealed_record(s, pkt, len, &n);
+            p = stftp_sealed_record(s, pkt, len, &n);
             if (!p)
                 goto refused;
         }
@@ -609,6 +627,8 @@ refused:
     return -1;
 }
 
+#endif /* !STFTP_EMBEDDED */
+
 /* Large enough for any ERROR, and for control packets with a tiny blksize */
 #define MIN_BLOCK 600
 
@@ -617,6 +637,8 @@ int stftp_reserve(struct stftp_session *s, size_t blksize)
     size_t cap = (blksize > MIN_BLOCK ? blksize : MIN_BLOCK) + 4 + STFTP_TAG;
     uint8_t *rx;
 
+    if (s->window > STFTP_MAX_WINDOW)
+        return -1;              /* the kept records are bounded by this */
     if (cap <= s->cap)
         return 0;
     rx = malloc(cap);

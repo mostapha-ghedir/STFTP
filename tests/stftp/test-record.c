@@ -90,6 +90,42 @@ static void retransmission(void)
     stftp_end(&b);
 }
 
+static void cache_bounds(void)
+{
+    static struct stftp_session a;
+    uint8_t out[64], big[2048];
+    uint8_t pkt[1500] = { 0, 3, 0, 1 };
+    uint8_t ack[4] = { 0, 4, 0, 1 };
+    int n;
+
+    stftp_end(&a);
+    a.active = true;
+    a.window = STFTP_MAX_WINDOW;
+    check("window of 64 accepted", !stftp_reserve(&a, 1428));
+    stftp_end(&a);
+    a.active = true;
+    a.window = STFTP_MAX_WINDOW + 1;
+    check("window of 65 refused", stftp_reserve(&a, 1428) == -1);
+    stftp_end(&a);
+
+    /* The first record fixes the slot size: a longer later record is refused, never overflows */
+    a.active = true;
+    a.window = 4;
+    pkt[1] = 3; pkt[3] = 1;
+    n = stftp_send(&a, sv[0], pkt, 100, NULL, 0);
+    recv(sv[1], big, sizeof big, 0);
+    check("first record sets the slot size", n == 100);
+    pkt[3] = 2;
+    check("a longer record than the slots is refused",
+          stftp_send(&a, sv[0], pkt, 1400, NULL, 0) == -1);
+    pkt[3] = 3;
+    n = stftp_send(&a, sv[0], pkt, 100, NULL, 0);
+    recv(sv[1], big, sizeof big, 0);
+    check("shorter records still work", n == 100);
+    stftp_end(&a);
+    (void)out; (void)ack;
+}
+
 static int load(const char *size)
 {
     static const char path[] = "test-record.keys";
@@ -113,6 +149,7 @@ int main(void)
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv))
         return 2;
     retransmission();
+    cache_bounds();
     check("max_size 100 accepted", !load("100"));
     check("max_size -1 rejected", load("-1") == -1);
     check("max_size +1 rejected", load("+1") == -1);

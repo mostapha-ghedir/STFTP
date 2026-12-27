@@ -34,6 +34,17 @@ for mode in silent forge; do
 done
 out=$(probe rrq ack missing)
 check "error is delivered after proof" 'grep -q "opcode=5 code=1" <<<"$out"'
+# The OACK must have one length, whatever the file and the options
+lens=
+for args in "rrq silent exists" "rrq silent missing" "rrq silent denied" "rrq silent exists blksize 1024 tsize 0" \
+    "rrq silent missing blksize 1024 tsize 0" "rrq silent denied blksize 1024 tsize 0" "wrq silent nodir/x" \
+    "wrq silent new blksize 1428 windowsize 8 timeout 3"; do
+    o=$(probe $args | sed -n 's/^OACK len=\([0-9]*\).*/\1/p' | head -1)
+    lens="$lens $o"
+done
+out="$lens"
+check "OACK length is the same for every file state and option set ($lens )" \
+    '[ "$(echo $lens | tr " " "\n" | sort -u | wc -l)" = 1 ] && [ -n "$(echo $lens)" ]'
 out=$(probe rrq silent exists rollover 1)
 check "rollover=1 is not acknowledged" 'grep -q OACK <<<"$out" && ! grep -q rollover <<<"$out"'
 out=$(probe rrq silent exists rollover 0)

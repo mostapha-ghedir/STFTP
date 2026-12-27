@@ -1,10 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
-#include "stftp-noise.h"
-struct stftp_session{uint8_t ktx[32],krx[32];uint64_t tx_hi,rx_hi;int active;};
-int stftp_seal(struct stftp_session*,const void*,int,void*,int);
-int stftp_open(struct stftp_session*,const void*,int,void*,int);
+#include "stftp.h"
 extern uint32_t _ebss,_estack,_sdata,_edata,_sidata,_sbss;
 static void sh(int op,const void*a){register int r0 __asm__("r0")=op;register const void*r1 __asm__("r1")=a;__asm__ volatile("bkpt 0xab":"+r"(r0):"r"(r1):"memory");}
 static void put(const char*s){sh(4,s);}
@@ -14,8 +11,8 @@ __attribute__((noinline)) static uint32_t paint(void){uint32_t sp;__asm__("mov %
 static uint32_t used(uint32_t top){uint32_t*p=&_ebss;while(*p==0xA5A5A5A5)p++;return top-(uint32_t)p;}
 __attribute__((noinline)) static int client_side(void){
  struct stftp_hs c; struct stftp_session s={0}; size_t n; uint8_t pr[22]="NoiseTFTP/1";
- stftp_hs_init(&c,1,psk,pr,19); stftp_hs_write(&c,ec,(const uint8_t*)"boot.img\0octet",15,m1);
- struct stftp_hs sv; stftp_hs_init(&sv,0,psk,pr,19); if(stftp_hs_read(&sv,m1,63,pl,&n))return 1; stftp_hs_write(&sv,es,(const uint8_t*)"",0,m2);
+ stftp_hs_init(&c,1,psk,pr,22); stftp_hs_write(&c,ec,(const uint8_t*)"boot.img\0octet",15,m1);
+ struct stftp_hs sv; stftp_hs_init(&sv,0,psk,pr,22); if(stftp_hs_read(&sv,m1,63,pl,&n))return 1; stftp_hs_write(&sv,es,(const uint8_t*)"",0,m2);
  if(stftp_hs_read(&c,m2,48,pl,&n))return 2; stftp_hs_split(&c,s.ktx,s.krx); memcpy(s.krx,s.ktx,32); s.active=1;
  data[1]=3; data[3]=1; if(stftp_seal(&s,data,516,pk,600)!=532)return 3; if(stftp_open(&s,pk,532,out,600)!=516)return 4;
  pk[100]^=1; if(stftp_open(&s,pk,532,out,600)!=-1)return 5; return 0;}

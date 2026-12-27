@@ -28,7 +28,7 @@ class Session:
             return
         d, self.peer = self.sock.recvfrom(2048)
         assert d[:8] == b"\0\6stftp\0" and d[-1] == 0, d[:20]
-        self.options = hs.read_msg2(b64d(d[8:-1].decode()))
+        self.options = unpad_p2(hs.read_msg2(b64d(d[8:-1].decode())))
         self.kcs, self.ksc = hs.split()
 
     def send(self, op, seq, payload=b""):

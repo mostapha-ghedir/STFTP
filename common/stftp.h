@@ -7,13 +7,16 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#ifndef STFTP_EMBEDDED               /* firmware: no sockets, no files */
 #include <sys/socket.h>
+#endif
 #include "stftp-noise.h"
 
 #define STFTP_TAG       16
 #define STFTP_MAX_WINDOW 64
 #define STFTP_MAX_P1    315
 #define STFTP_MAX_P2    400
+#define STFTP_P2_PAD    128     /* every P2 is zero-padded to this length on the wire */
 #define STFTP_MAX_VALUE 640     /* base64url text including NUL */
 #define STFTP_MAX_WIRE  (65464 + 4 + STFTP_TAG)
 
@@ -50,9 +53,11 @@ extern void (*stftp_test_rng)(void *, size_t);  /* replaces the random source */
 #endif
 
 int stftp_random(void *, size_t);
+#ifndef STFTP_EMBEDDED
 int stftp_load_keys(const char *path, struct stftp_keytab *);
 void stftp_free_keys(struct stftp_keytab *);
 int stftp_load_client_key(const char *path, uint8_t kid[8], uint8_t psk[32]);
+#endif /* !STFTP_EMBEDDED */
 const struct stftp_key *stftp_find_key(const struct stftp_keytab *,
                                        const uint8_t kid[8]);
 
@@ -81,8 +86,16 @@ int stftp_server_reply(struct stftp_hs *, const uint8_t *p2, size_t p2len,
 int stftp_seal(struct stftp_session *, const void *, int, void *, int);
 int stftp_open(struct stftp_session *, const void *, int, void *, int);
 /* sendto() that seals if the session is active; returns len or -1 */
+/*
+ * The sealed form of a DATA or ACK packet, kept for retransmission: the stored record if this
+ * block was sent before, else a new one (NULL if refused). For transports without sockets.
+ */
+const uint8_t *stftp_sealed_record(struct stftp_session *, const uint8_t *pkt, int len, int *n);
+
+#ifndef STFTP_EMBEDDED
 int stftp_send(struct stftp_session *, int fd, const void *, int len,
                const struct sockaddr *, socklen_t);
+#endif
 /* Allocate the receive buffer for this blksize; 0 on success */
 int stftp_reserve(struct stftp_session *, size_t blksize);
 /* Wipe and free the buffers, kept records and keys */

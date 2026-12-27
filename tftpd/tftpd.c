@@ -26,6 +26,8 @@
 #include <pwd.h>
 #include <limits.h>
 #include <syslog.h>
+#include <dirent.h>
+#include <sys/file.h>
 
 #include "common/tftpsubs.h"
 #include "common/tftp-io.h"
@@ -157,6 +159,7 @@ static FILE *file;
 
 static struct stftp_keytab sec_keys;
 static bool sec_required;       /* --key-file given: no plain TFTP */
+static void sec_clean_stale(void);
 static bool sec_pending;        /* request verified, OACK not yet built */
 static bool sec_is_write;       /* the request was a WRQ */
 static struct stftp_session sec;
@@ -1176,6 +1179,10 @@ int main(int argc, char **argv)
      * These signals are handled synchronously: the handler simply
      * sets a flag, and expect pollset_poll() to return EINTR.
      */
+#ifdef HAVE_STFTP
+    if (sec_required && (dopt.standalone || dopt.systemd))
+        sec_clean_stale();
+#endif
     set_signal(SIGHUP,  dopt.standalone ? handle_reload : handle_exit, 0);
     set_signal(SIGTERM, handle_exit, 0);
     set_signal(SIGINT,  handle_exit, 0);
@@ -3046,6 +3053,77 @@ static int sec_check_upload(const char *filename, int mode,
     return 0;
 }
 
+/* ".stftp-" + 16 hex digits + ".tmp" */
+static bool sec_is_temp_name(const char *n)
+{
+    size_t i;
+
+    if (strlen(n) != 7 + 16 + 4 || strncmp(n, ".stftp-", 7) || strcmp(n + 23, ".tmp"))
+        return false;
+    for (i = 7; i < 23; i++)
+        if (!isxdigit((unsigned char)n[i]))
+            return false;
+    return true;
+}
+
+/*
+ * Remove the temporary files of uploads whose server died. Symbolic links are
+ * not followed, and only regular files named like our temporary files whose
+ * lock nobody holds are removed: a running upload keeps its lock.
+ */
+static void sec_clean_dir(int dfd, int depth, unsigned long *removed)
+{
+    DIR *d = fdopendir(dfd);
+    struct dirent *e;
+
+    if (!d) {
+        close(dfd);
+        return;
+    }
+    while ((e = readdir(d))) {
+        struct stat st;
+
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        if (sec_is_temp_name(e->d_name)) {
+            int fd = openat(dirfd(d), e->d_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+
+            if (fd >= 0) {
+                if (!fstat(fd, &st) && S_ISREG(st.st_mode) &&
+                    !flock(fd, LOCK_EX | LOCK_NB) &&
+                    !unlinkat(dirfd(d), e->d_name, 0))
+                    (*removed)++;
+                close(fd);
+            }
+        } else if (depth > 0 &&
+                   !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) &&
+                   S_ISDIR(st.st_mode)) {
+            int sub = openat(dirfd(d), e->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+
+            if (sub >= 0)
+                sec_clean_dir(sub, depth - 1, removed);
+        }
+    }
+    closedir(d);
+}
+
+static void sec_clean_stale(void)
+{
+    size_t i;
+
+    for (i = 0; i < sec_keys.count; i++) {
+        unsigned long removed = 0;
+        int fd = open(sec_keys.keys[i].dir, O_RDONLY | O_DIRECTORY);
+
+        if (fd < 0)
+            continue;
+        sec_clean_dir(fd, 8, &removed);
+        if (removed)
+            tftpd_log(LOG_INFO, "removed %lu stale upload file(s) below %s",
+                      removed, sec_keys.keys[i].dir);
+    }
+}
+
 static void sec_discard(void)
 {
     if (up_created)
@@ -3068,6 +3146,9 @@ static bool sec_create_temp(bool convert)
         return false;
     up_created = true;
     atexit(sec_discard);        /* also covers timeouts */
+    /* Held until the process ends, however it ends: a lock that can be
+       taken by someone else marks a temporary file whose writer is gone. */
+    (void)flock(fd, LOCK_EX | LOCK_NB);
     if (up_exists && fchmod(fd, up_mode))
         tftpd_log(LOG_WARNING, "%s: fchmod: %s", from_str, strerror(errno));
     file = fdopen(fd, convert ? "wt" : "wb");
