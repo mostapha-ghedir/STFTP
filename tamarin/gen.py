@@ -3,7 +3,6 @@
 import sys, os
 VARIANTS = {
     "noisetftp.spthy": set(),
-    "noisetftp-buggy-reseal.spthy": {"BUGGY_RESEAL"},
     "noisetftp-buggy-early-error.spthy": {"BUGGY_EARLY_ERROR"},
 }
 RECORDS = {
