@@ -12,7 +12,7 @@ def flood(rate,dur,c):
     so=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); r=forged(); t0=time.time(); n=0
     while time.time()-t0<dur:
         so.sendto(r,('127.0.0.1',17301)); n+=1
-        if rate and n/rate>time.time()-t0: time.sleep(n/rate-(time.time()-t0))
+        if rate: time.sleep(max(0,n/rate-(time.time()-t0)))
     c.value=n
 for rate in (0.001,1000,10000,0):
     c=mp.Value('l',0)
