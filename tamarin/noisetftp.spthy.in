@@ -1,0 +1,320 @@
+theory NoiseTFTP_Records
+begin
+
+/*
+ * NoiseTFTP: handshake and record layer, many blocks, both directions.
+ *
+ * Compared with ../stftp_wrq.spthy this adds:
+ *   - unbounded block sequences (read: ACK n / DATA n+1; write: DATA n / ACK n)
+ *   - the record nonce (key, packet type, extended sequence) and a Sealed()
+ *     action for every AEAD invocation
+ *   - option negotiation (P1 carries the options, P2 the granted ones)
+ *   - ERROR records, sent at most once, only after the client proved its keys
+ *   - compromise of the PSK and of either ephemeral secret
+ *
+ * Build flags (tamarin-prover -D...):
+ *   BUGGY_RESEAL        a retransmission encrypts a changed buffer again
+ *   BUGGY_EARLY_ERROR   the server answers a bad request before any proof
+ *
+ * Abstractions (see README.md for what this does NOT cover):
+ *   AEAD is ideal symmetric encryption under <key, type, seq>; the header is
+ *   authenticated by putting it in the plaintext. w(n) is the 16-bit wire
+ *   block number, modelled as a public function of the extended sequence n:
+ *   the receiver rebuilds n from its own state. The arithmetic of that
+ *   rebuilding is checked exhaustively in C (tests/stftp/test-seq.c).
+ */
+
+builtins: diffie-hellman, symmetric-encryption, hashing
+functions: succ/1, neg/1, w/1
+
+macros:
+  ack(k, n)    = <'ACK',  w(n), senc(<'hdr', 'ACK',  w(n), 'empty'>, <k, 'ACK',  n>)>,
+  data(k, n, d) = <'DATA', w(n), senc(<'hdr', 'DATA', w(n), d>,       <k, 'DATA', n>)>,
+  err(k, cd)   = <'ERROR', cd,   senc(<'hdr', 'ERROR', cd, 'msg'>,     <k, 'ERROR', '0'>)>
+
+rule Ops:      [ ] --[ OnlyOnce('ops') ]-> [ !Op('RRQ'), !Op('WRQ') ]
+restriction once: "All x #i #j. OnlyOnce(x) @ i & OnlyOnce(x) @ j ==> #i = #j"
+
+rule Provision:
+  [ Fr(~psk), Fr(~kid) ] --> [ !Key($C, $S, ~kid, ~psk), Out(~kid) ]
+
+rule Reveal_PSK:
+  [ !Key(C, S, kid, psk) ] --[ Reveal(psk) ]-> [ Out(psk) ]
+
+/* An ephemeral secret leaks at any time (the C code erases them, the model does not rely on it) */
+rule Reveal_Eph:
+  [ !Eph(PE, sec) ] --[ RevEph(PE) ]-> [ Out(sec) ]
+
+/* ------------------------------------------------------------------ handshake */
+
+rule Client_Request:
+  let E  = 'g'^~ec
+      k1 = h(<psk, op, kid, E, 'k1'>)
+  in
+  [ !Op(op), !Key($C, $S, kid, psk), Fr(~ec), Fr(~name), Fr(~opts) ]
+  --[ ClientStart($C, op, ~name, psk) ]->
+  [ Client1($C, $S, op, kid, psk, ~ec, ~name, ~opts), !Eph(E, ~ec),
+    Out(<op, kid, E, senc(<'p1', op, kid, E, ~name, ~opts>, k1)>) ]
+
+rule Server_Reply_Ok:
+  let G   = 'g'^~es
+      k1  = h(<psk, op, kid, E, 'k1'>)
+      ss  = E^~es
+      k2  = h(<psk, op, kid, E, G, ss, 'k2'>)
+      kcs = h(<psk, op, kid, E, G, ss, 'c2s'>)
+      ksc = h(<psk, op, kid, E, G, ss, 's2c'>)
+  in
+  [ !Op(op), !Key($C, $S, kid, psk), Fr(~es),
+    In(<op, kid, E, senc(<'p1', op, kid, E, name, opts>, k1)>) ]
+  --[ ServerRunning($S, $C, <op, kcs, ksc, name, opts>), HS(psk, E, G),
+      ReqSeen($S, op, E, name, opts), KeysS(psk, E, G, kcs, ksc) ]->
+  [ Server1($S, $C, op, psk, kcs, ksc, name, opts, 'ok'), !Eph(G, ~es),
+    Out(<'OACK', G, senc(<'p2', E, G, neg(opts)>, k2)>) ]
+
+/* Same visible answer: the request names a file that cannot be served */
+rule Server_Reply_Bad:
+  let G   = 'g'^~es
+      k1  = h(<psk, op, kid, E, 'k1'>)
+      ss  = E^~es
+      k2  = h(<psk, op, kid, E, G, ss, 'k2'>)
+      kcs = h(<psk, op, kid, E, G, ss, 'c2s'>)
+      ksc = h(<psk, op, kid, E, G, ss, 's2c'>)
+  in
+  [ !Op(op), !Key($C, $S, kid, psk), Fr(~es),
+    In(<op, kid, E, senc(<'p1', op, kid, E, name, opts>, k1)>) ]
+  --[ ServerRunning($S, $C, <op, kcs, ksc, name, opts>), HS(psk, E, G),
+      ReqSeen($S, op, E, name, opts), KeysS(psk, E, G, kcs, ksc)
+#ifdef BUGGY_EARLY_ERROR
+      , Sealed(ksc, 'ERROR', '0', $code), ErrorSent(<kcs, ksc>, $code)
+#endif
+    ]->
+  [ Server1($S, $C, op, psk, kcs, ksc, name, opts, 'bad'), !Eph(G, ~es),
+#ifdef BUGGY_EARLY_ERROR
+    Out(err(ksc, $code)),
+#endif
+    Out(<'OACK', G, senc(<'p2', E, G, neg(opts)>, k2)>) ]
+
+rule Client_Finish_Read:
+  let E   = 'g'^~ec
+      ss  = G^~ec
+      k2  = h(<psk, 'RRQ', kid, E, G, ss, 'k2'>)
+      kcs = h(<psk, 'RRQ', kid, E, G, ss, 'c2s'>)
+      ksc = h(<psk, 'RRQ', kid, E, G, ss, 's2c'>)
+  in
+  [ Client1($C, $S, 'RRQ', kid, psk, ~ec, name, opts),
+    In(<'OACK', G, senc(<'p2', E, G, neg(opts)>, k2)>) ]
+  --[ ClientCommit($C, $S, <'RRQ', kcs, ksc, name, opts>, psk),
+      ClientRunning($C, $S, <'RRQ', kcs, ksc, name, opts>),
+      Sealed(kcs, 'ACK', '0', 'empty'), ClientProof(<kcs, ksc>),
+      KeysC(psk, E, G, kcs, ksc) ]->
+  [ CRead($C, $S, psk, kcs, ksc, succ('0')), Out(ack(kcs, '0')) ]
+
+rule Client_Finish_Write:
+  let E   = 'g'^~ec
+      ss  = G^~ec
+      k2  = h(<psk, 'WRQ', kid, E, G, ss, 'k2'>)
+      kcs = h(<psk, 'WRQ', kid, E, G, ss, 'c2s'>)
+      ksc = h(<psk, 'WRQ', kid, E, G, ss, 's2c'>)
+  in
+  [ Client1($C, $S, 'WRQ', kid, psk, ~ec, name, opts),
+    In(<'OACK', G, senc(<'p2', E, G, neg(opts)>, k2)>), Fr(~file) ]
+  --[ ClientCommit($C, $S, <'WRQ', kcs, ksc, name, opts>, psk),
+      ClientRunning($C, $S, <'WRQ', kcs, ksc, name, opts>),
+      Sealed(kcs, 'DATA', succ('0'), ~file), ClientProof(<kcs, ksc>),
+      KeysC(psk, E, G, kcs, ksc),
+      Uploaded($C, <kcs, ksc>, succ('0'), ~file, psk, E, G) ]->
+  [ CWrite($C, $S, psk, kcs, ksc, succ('0'), E, G), Out(data(kcs, succ('0'), ~file)) ]
+
+/* ------------------------------------------------------------------ read */
+
+rule Server_Read_First:
+  [ Server1($S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'ok'),
+    In(ack(kcs, '0')), Fr(~d) ]
+  --[ ServerCommit($S, $C, <'RRQ', kcs, ksc, name, opts>, psk),
+      Sealed(ksc, 'DATA', succ('0'), ~d),
+      SentData($S, <kcs, ksc>, succ('0'), ~d, psk) ]->
+  [ SRead($S, $C, psk, kcs, ksc, succ('0')), Out(data(ksc, succ('0'), ~d)) ]
+
+rule Server_Read_Next:
+  [ SRead($S, $C, psk, kcs, ksc, n), In(ack(kcs, n)), Fr(~d) ]
+  --[ Sealed(ksc, 'DATA', succ(n), ~d),
+      SentData($S, <kcs, ksc>, succ(n), ~d, psk) ]->
+  [ SRead($S, $C, psk, kcs, ksc, succ(n)), Out(data(ksc, succ(n), ~d)) ]
+
+rule Client_Read_Data:
+  [ CRead($C, $S, psk, kcs, ksc, n), In(data(ksc, n, d)) ]
+  --[ Sealed(kcs, 'ACK', n, 'empty'),
+      Downloaded($C, <kcs, ksc>, n, d, psk) ]->
+  [ CRead($C, $S, psk, kcs, ksc, succ(n)), Out(ack(kcs, n)) ]
+
+/* ------------------------------------------------------------------ write */
+
+rule Server_Write_First:
+  [ Server1($S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'ok'),
+    In(data(kcs, succ('0'), f)) ]
+  --[ ServerCommit($S, $C, <'WRQ', kcs, ksc, name, opts>, psk),
+      Sealed(ksc, 'ACK', succ('0'), 'empty'),
+      Stored($S, <kcs, ksc>, succ('0'), f, psk) ]->
+  [ SWrite($S, $C, psk, kcs, ksc, succ(succ('0'))), Out(ack(ksc, succ('0'))) ]
+
+rule Server_Write_Next:
+  [ SWrite($S, $C, psk, kcs, ksc, n), In(data(kcs, n, f)) ]
+  --[ Sealed(ksc, 'ACK', n, 'empty'),
+      Stored($S, <kcs, ksc>, n, f, psk) ]->
+  [ SWrite($S, $C, psk, kcs, ksc, succ(n)), Out(ack(ksc, n)) ]
+
+rule Client_Write_Next:
+  [ CWrite($C, $S, psk, kcs, ksc, n, E, G), In(ack(ksc, n)), Fr(~file) ]
+  --[ Sealed(kcs, 'DATA', succ(n), ~file),
+      Uploaded($C, <kcs, ksc>, succ(n), ~file, psk, E, G) ]->
+  [ CWrite($C, $S, psk, kcs, ksc, succ(n), E, G), Out(data(kcs, succ(n), ~file)) ]
+
+/* ------------------------------------------------------------------ errors */
+
+/* A bad request: the ERROR is sent only once, and only after the client's first record */
+rule Server_Error_Read:
+  [ Server1($S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'bad'), In(ack(kcs, '0')) ]
+  --[ ServerCommit($S, $C, <'RRQ', kcs, ksc, name, opts>, psk),
+#ifndef BUGGY_EARLY_ERROR
+      Sealed(ksc, 'ERROR', '0', $code), ErrorSent(<kcs, ksc>, $code)
+#else
+      ErrorLate(<kcs, ksc>)
+#endif
+    ]->
+  [
+#ifndef BUGGY_EARLY_ERROR
+    Out(err(ksc, $code))
+#endif
+  ]
+
+rule Server_Error_Write:
+  [ Server1($S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'bad'), In(data(kcs, succ('0'), f)) ]
+  --[ ServerCommit($S, $C, <'WRQ', kcs, ksc, name, opts>, psk),
+#ifndef BUGGY_EARLY_ERROR
+      Sealed(ksc, 'ERROR', '0', $code), ErrorSent(<kcs, ksc>, $code)
+#else
+      ErrorLate(<kcs, ksc>)
+#endif
+    ]->
+  [
+#ifndef BUGGY_EARLY_ERROR
+    Out(err(ksc, $code))
+#endif
+  ]
+
+rule Client_Error_Read:
+  [ CRead($C, $S, psk, kcs, ksc, n), In(err(ksc, cd)) ]
+  --[ ClientGotError($C, <kcs, ksc>, cd, psk) ]-> [ ]
+
+rule Client_Error_Write:
+  [ CWrite($C, $S, psk, kcs, ksc, n, E, G), In(err(ksc, cd)) ]
+  --[ ClientGotError($C, <kcs, ksc>, cd, psk) ]-> [ ]
+
+#ifdef BUGGY_RESEAL
+/* The send buffer changed before a retry and the record was encrypted again */
+rule Reseal_Data:
+  [ SRead($S, $C, psk, kcs, ksc, n), Fr(~d2) ]
+  --[ Sealed(ksc, 'DATA', n, ~d2) ]-> [ SRead($S, $C, psk, kcs, ksc, n), Out(data(ksc, n, ~d2)) ]
+#endif
+
+/* ------------------------------------------------------------------ lemmas */
+
+lemma executable_read: exists-trace
+  "Ex C sid d k #i. Downloaded(C, sid, succ(succ(succ('0'))), d, k) @ i
+     & not (Ex x #r. Reveal(x) @ r)"
+
+lemma executable_write: exists-trace
+  "Ex S sid f k #i. Stored(S, sid, succ(succ(succ('0'))), f, k) @ i
+     & not (Ex x #r. Reveal(x) @ r)"
+
+lemma executable_error: exists-trace
+  "Ex C sid cd k #i. ClientGotError(C, sid, cd, k) @ i & not (Ex x #r. Reveal(x) @ r)"
+
+/* --- session keys: secrecy and freshness (helper lemmas for the rest) --- */
+
+lemma keys_s2c_secret_server [reuse]:
+  "All psk E G kcs ksc #i #k. KeysS(psk, E, G, kcs, ksc) @ i & K(ksc) @ k
+     ==> (Ex #r. Reveal(psk) @ r & r < i)
+       | ((Ex #r. Reveal(psk) @ r) & ((Ex #e. RevEph(E) @ e) | (Ex #e. RevEph(G) @ e)))"
+
+lemma keys_c2s_secret_server [reuse]:
+  "All psk E G kcs ksc #i #k. KeysS(psk, E, G, kcs, ksc) @ i & K(kcs) @ k
+     ==> (Ex #r. Reveal(psk) @ r & r < i)
+       | ((Ex #r. Reveal(psk) @ r) & ((Ex #e. RevEph(E) @ e) | (Ex #e. RevEph(G) @ e)))"
+
+lemma keys_s2c_secret_client [reuse]:
+  "All psk E G kcs ksc #i #k. KeysC(psk, E, G, kcs, ksc) @ i & K(ksc) @ k
+     ==> (Ex #r. Reveal(psk) @ r & r < i)
+       | ((Ex #r. Reveal(psk) @ r) & ((Ex #e. RevEph(E) @ e) | (Ex #e. RevEph(G) @ e)))"
+
+lemma keys_c2s_secret_client [reuse]:
+  "All psk E G kcs ksc #i #k. KeysC(psk, E, G, kcs, ksc) @ i & K(kcs) @ k
+     ==> (Ex #r. Reveal(psk) @ r & r < i)
+       | ((Ex #r. Reveal(psk) @ r) & ((Ex #e. RevEph(E) @ e) | (Ex #e. RevEph(G) @ e)))"
+
+lemma keys_fresh_server [reuse]:
+  "All psk1 psk2 E1 E2 G kcs1 kcs2 ksc1 ksc2 #i #j.
+     KeysS(psk1, E1, G, kcs1, ksc1) @ i & KeysS(psk2, E2, G, kcs2, ksc2) @ j ==> #i = #j"
+
+lemma keys_fresh_client [reuse]:
+  "All psk1 psk2 E G1 G2 kcs1 kcs2 ksc1 ksc2 #i #j.
+     KeysC(psk1, E, G1, kcs1, ksc1) @ i & KeysC(psk2, E, G2, kcs2, ksc2) @ j ==> #i = #j"
+
+lemma client_keys_match [reuse]:
+  "All psk E G kcs ksc #i. KeysC(psk, E, G, kcs, ksc) @ i
+     ==> (Ex #j. KeysS(psk, E, G, kcs, ksc) @ j & j < i)
+       | (Ex #r. Reveal(psk) @ r & r < i)"
+
+/* --- authentication and agreement on operation, keys, name and options --- */
+
+lemma client_authenticates_server:
+  "All C S t psk #i. ClientCommit(C, S, t, psk) @ i
+     ==> (Ex #j. ServerRunning(S, C, t) @ j & j < i)
+       | (Ex #r. Reveal(psk) @ r & r < i)"
+
+lemma server_authenticates_client_injective:
+  "All S C t psk #i. ServerCommit(S, C, t, psk) @ i
+     ==> (Ex #j. ClientRunning(C, S, t) @ j & j < i
+              & not (Ex S2 C2 #i2. ServerCommit(S2, C2, t, psk) @ i2 & not (#i2 = #i)))
+       | (Ex #r. Reveal(psk) @ r & r < i)"
+
+/* --- errors --- */
+
+lemma error_only_after_proof:
+  "All sid cd #i. ErrorSent(sid, cd) @ i
+     ==> (Ex #j. ClientProof(sid) @ j & j < i)
+       | (Ex psk #r. Reveal(psk) @ r & r < i)"
+
+/* --- secrecy under compromise --- */
+
+/* Compromise of an ephemeral secret alone reveals nothing; a later PSK leak
+   needs an ephemeral secret of that very session. */
+/* Stated for the first block; later blocks use the same keys and are fresh values
+   under them, but an unbounded induction over the block chain is not automatic. */
+lemma data_sent_forward_secrecy:
+  "All S sid d psk #i #k. SentData(S, sid, succ('0'), d, psk) @ i & K(d) @ k
+     ==> (Ex #r. Reveal(psk) @ r & r < i)
+       | ((Ex #r. Reveal(psk) @ r) & (Ex E G #h. HS(psk, E, G) @ h
+            & ((Ex #e. RevEph(E) @ e) | (Ex #e. RevEph(G) @ e))))"
+
+lemma file_uploaded_forward_secrecy:
+  "All C sid f psk E G #i #k. Uploaded(C, sid, succ('0'), f, psk, E, G) @ i & K(f) @ k
+     ==> (Ex #r. Reveal(psk) @ r & r < i)
+       | ((Ex #r. Reveal(psk) @ r) & ((Ex #e. RevEph(E) @ e) | (Ex #e. RevEph(G) @ e)))"
+
+lemma request_secret_without_psk_leak:
+  "All C op name psk #i #k. ClientStart(C, op, name, psk) @ i & K(name) @ k
+     ==> (Ex #r. Reveal(psk) @ r)"
+
+/* --- known limits: these are EXPECTED to be falsified --- */
+
+/* The first request payload has no forward secrecy */
+lemma filename_forward_secrecy:
+  "All C op name psk #i #k. ClientStart(C, op, name, psk) @ i & K(name) @ k
+     ==> (Ex #r. Reveal(psk) @ r & r < i)"
+
+/* A recorded request can be replayed: the server answers it with a new session */
+lemma request_not_replayable:
+  "All S op E n o #i #j. ReqSeen(S, op, E, n, o) @ i & ReqSeen(S, op, E, n, o) @ j ==> #i = #j"
+
+end

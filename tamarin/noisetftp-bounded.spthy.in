@@ -1,0 +1,181 @@
+theory NoiseTFTP_RecordLayerBounded
+begin
+
+/*
+ * Record layer alone, with ideal session keys.  The handshake model
+ * (noisetftp.spthy) proves that every session has fresh keys, secret unless
+ * the PSK and an ephemeral secret leak (keys_fresh_*, keys_*_secret_*); here
+ * those keys are drawn at random, so that nonce uniqueness, ordering and
+ * integrity of the records are proven without Diffie-Hellman reasoning.
+ * Block numbers are bounded here (0..3): this is the model for authenticity,
+ * order and single acceptance. Nonce uniqueness for unbounded transfers is
+ * proven in noisetftp-records.spthy.
+ */
+
+builtins: symmetric-encryption, hashing
+functions: neg/1, w/1
+
+macros:
+  ack(k, n)    = <'ACK',  w(n), senc(<'hdr', 'ACK',  w(n), 'empty'>, <k, 'ACK',  n>)>,
+  data(k, n, d) = <'DATA', w(n), senc(<'hdr', 'DATA', w(n), d>,       <k, 'DATA', n>)>,
+  err(k, cd)   = <'ERROR', cd,   senc(<'hdr', 'ERROR', cd, 'msg'>,    <k, 'ERROR', '0'>)>
+
+rule Ops:      [ ] --[ OnlyOnce('ops') ]-> [ !Op('RRQ'), !Op('WRQ'), !Next('0', '1'), !Next('1', '2'), !Next('2', '3'), !Next('3', '4') ]
+restriction once: "All x #i #j. OnlyOnce(x) @ i & OnlyOnce(x) @ j ==> #i = #j"
+
+rule Session_Ok:
+  [ !Op(op), Fr(~psk), Fr(~kcs), Fr(~ksc), Fr(~name), Fr(~opts), Fr(~E), Fr(~G) ]
+  --[ NewSession(), KeyPairMade(~kcs, ~ksc) ]->
+  [ Server1($S, $C, op, ~psk, ~kcs, ~ksc, ~name, ~opts, 'ok'),
+    Client0($C, $S, op, ~psk, ~kcs, ~ksc, ~E, ~G), !KeyPair(~kcs, ~ksc) ]
+
+rule Session_Bad:
+  [ !Op(op), Fr(~psk), Fr(~kcs), Fr(~ksc), Fr(~name), Fr(~opts), Fr(~E), Fr(~G) ]
+  --[ NewSession(), KeyPairMade(~kcs, ~ksc) ]->
+  [ Server1($S, $C, op, ~psk, ~kcs, ~ksc, ~name, ~opts, 'bad'),
+    Client0($C, $S, op, ~psk, ~kcs, ~ksc, ~E, ~G), !KeyPair(~kcs, ~ksc) ]
+
+rule Reveal_Keys:
+  [ !KeyPair(kcs, ksc) ] --[ RevKeys(kcs, ksc) ]-> [ Out(kcs), Out(ksc) ]
+
+rule Client_Start_Read:
+  [ Client0($C, $S, 'RRQ', psk, kcs, ksc, E, G) ]
+  --[ Sealed(kcs, 'ACK', '0', 'empty'), ClientProof(<kcs, ksc>) ]->
+  [ CRead($C, $S, psk, kcs, ksc, '1'), Out(ack(kcs, '0')) ]
+
+rule Client_Start_Write:
+  [ Client0($C, $S, 'WRQ', psk, kcs, ksc, E, G), Fr(~file) ]
+  --[ Sealed(kcs, 'DATA', '1', ~file), ClientProof(<kcs, ksc>),
+      Uploaded($C, <kcs, ksc>, '1', ~file, psk, E, G) ]->
+  [ CWrite($C, $S, psk, kcs, ksc, '1', E, G), Out(data(kcs, '1', ~file)) ]
+
+/* ------------------------------------------------------------------ read */
+
+rule Server_Read_First:
+  [ Server1($S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'ok'),
+    In(ack(kcs, '0')), Fr(~d) ]
+  --[ ServerCommit($S, $C, <'RRQ', kcs, ksc, name, opts>, psk),
+      Sealed(ksc, 'DATA', '1', ~d),
+      SentData($S, <kcs, ksc>, '1', ~d, psk) ]->
+  [ SRead($S, $C, psk, kcs, ksc, '1'), Out(data(ksc, '1', ~d)) ]
+
+rule Server_Read_Next:
+  [ !Next(n, nn), SRead($S, $C, psk, kcs, ksc, n), In(ack(kcs, n)), Fr(~d) ]
+  --[ Sealed(ksc, 'DATA', nn, ~d),
+      SentData($S, <kcs, ksc>, nn, ~d, psk) ]->
+  [ SRead($S, $C, psk, kcs, ksc, nn), Out(data(ksc, nn, ~d)) ]
+
+rule Client_Read_Data:
+  [ !Next(n, nn), CRead($C, $S, psk, kcs, ksc, n), In(data(ksc, n, d)) ]
+  --[ Sealed(kcs, 'ACK', n, 'empty'),
+      Downloaded($C, <kcs, ksc>, n, d, psk) ]->
+  [ CRead($C, $S, psk, kcs, ksc, nn), Out(ack(kcs, n)) ]
+
+/* ------------------------------------------------------------------ write */
+
+rule Server_Write_First:
+  [ Server1($S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'ok'),
+    In(data(kcs, '1', f)) ]
+  --[ ServerCommit($S, $C, <'WRQ', kcs, ksc, name, opts>, psk),
+      Sealed(ksc, 'ACK', '1', 'empty'),
+      Stored($S, <kcs, ksc>, '1', f, psk) ]->
+  [ SWrite($S, $C, psk, kcs, ksc, '2'), Out(ack(ksc, '1')) ]
+
+rule Server_Write_Next:
+  [ !Next(n, nn), SWrite($S, $C, psk, kcs, ksc, n), In(data(kcs, n, f)) ]
+  --[ Sealed(ksc, 'ACK', n, 'empty'),
+      Stored($S, <kcs, ksc>, n, f, psk) ]->
+  [ SWrite($S, $C, psk, kcs, ksc, nn), Out(ack(ksc, n)) ]
+
+rule Client_Write_Next:
+  [ !Next(n, nn), CWrite($C, $S, psk, kcs, ksc, n, E, G), In(ack(ksc, n)), Fr(~file) ]
+  --[ Sealed(kcs, 'DATA', nn, ~file),
+      Uploaded($C, <kcs, ksc>, nn, ~file, psk, E, G) ]->
+  [ CWrite($C, $S, psk, kcs, ksc, nn, E, G), Out(data(kcs, nn, ~file)) ]
+
+/* ------------------------------------------------------------------ errors */
+
+/* A bad request: the ERROR is sent only once, and only after the client's first record */
+rule Server_Error_Read:
+  [ Server1($S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'bad'), In(ack(kcs, '0')) ]
+  --[ ServerCommit($S, $C, <'RRQ', kcs, ksc, name, opts>, psk),
+      Sealed(ksc, 'ERROR', '0', $code), ErrorSent(<kcs, ksc>, $code)
+    ]->
+  [
+    Out(err(ksc, $code))
+  ]
+
+rule Server_Error_Write:
+  [ Server1($S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'bad'), In(data(kcs, '1', f)) ]
+  --[ ServerCommit($S, $C, <'WRQ', kcs, ksc, name, opts>, psk),
+      Sealed(ksc, 'ERROR', '0', $code), ErrorSent(<kcs, ksc>, $code)
+    ]->
+  [
+    Out(err(ksc, $code))
+  ]
+
+rule Client_Error_Read:
+  [ CRead($C, $S, psk, kcs, ksc, n), In(err(ksc, cd)) ]
+  --[ ClientGotError($C, <kcs, ksc>, cd, psk) ]-> [ ]
+
+rule Client_Error_Write:
+  [ CWrite($C, $S, psk, kcs, ksc, n, E, G), In(err(ksc, cd)) ]
+  --[ ClientGotError($C, <kcs, ksc>, cd, psk) ]-> [ ]
+
+
+#ifdef BUGGY_RESEAL
+/* The send buffer changed before a retry and the record was encrypted again */
+rule Reseal_Data:
+  [ SRead($S, $C, psk, kcs, ksc, n), Fr(~d2) ]
+  --[ Sealed(ksc, 'DATA', n, ~d2) ]-> [ SRead($S, $C, psk, kcs, ksc, n), Out(data(ksc, n, ~d2)) ]
+#endif
+
+
+lemma kcs_secret [reuse]:
+  "All kcs ksc #i #k. KeyPairMade(kcs, ksc) @ i & K(kcs) @ k ==> (Ex #r. RevKeys(kcs, ksc) @ r)"
+
+lemma ksc_secret [reuse]:
+  "All kcs ksc #i #k. KeyPairMade(kcs, ksc) @ i & K(ksc) @ k ==> (Ex #r. RevKeys(kcs, ksc) @ r)"
+
+lemma executable_read: exists-trace
+  "Ex C sid d k #i. Downloaded(C, sid, '3', d, k) @ i & not (Ex a b #r. RevKeys(a, b) @ r)"
+
+lemma executable_write: exists-trace
+  "Ex S sid f k #i. Stored(S, sid, '3', f, k) @ i & not (Ex a b #r. RevKeys(a, b) @ r)"
+
+lemma executable_error: exists-trace
+  "Ex C sid cd k #i. ClientGotError(C, sid, cd, k) @ i & not (Ex a b #r. RevKeys(a, b) @ r)"
+
+lemma download_authentic:
+  "All C kcs ksc n d psk #i. Downloaded(C, <kcs, ksc>, n, d, psk) @ i
+     ==> (Ex S #j. SentData(S, <kcs, ksc>, n, d, psk) @ j & j < i) | (Ex #r. RevKeys(kcs, ksc) @ r)"
+
+lemma upload_authentic:
+  "All S kcs ksc n f psk #i. Stored(S, <kcs, ksc>, n, f, psk) @ i
+     ==> (Ex C E G #j. Uploaded(C, <kcs, ksc>, n, f, psk, E, G) @ j & j < i) | (Ex #r. RevKeys(kcs, ksc) @ r)"
+
+lemma write_in_order_2:
+  "All S kcs ksc f psk #i. Stored(S, <kcs, ksc>, '2', f, psk) @ i
+     ==> (Ex f0 #j. Stored(S, <kcs, ksc>, '1', f0, psk) @ j & j < i) | (Ex #r. RevKeys(kcs, ksc) @ r)"
+
+lemma write_in_order_3:
+  "All S kcs ksc f psk #i. Stored(S, <kcs, ksc>, '3', f, psk) @ i
+     ==> (Ex f0 #j. Stored(S, <kcs, ksc>, '2', f0, psk) @ j & j < i) | (Ex #r. RevKeys(kcs, ksc) @ r)"
+
+lemma read_in_order_2:
+  "All C kcs ksc d psk #i. Downloaded(C, <kcs, ksc>, '2', d, psk) @ i
+     ==> (Ex d0 #j. Downloaded(C, <kcs, ksc>, '1', d0, psk) @ j & j < i) | (Ex #r. RevKeys(kcs, ksc) @ r)"
+
+lemma read_in_order_3:
+  "All C kcs ksc d psk #i. Downloaded(C, <kcs, ksc>, '3', d, psk) @ i
+     ==> (Ex d0 #j. Downloaded(C, <kcs, ksc>, '2', d0, psk) @ j & j < i) | (Ex #r. RevKeys(kcs, ksc) @ r)"
+
+lemma error_only_after_proof:
+  "All sid cd #i. ErrorSent(sid, cd) @ i
+     ==> (Ex #j. ClientProof(sid) @ j & j < i) | (Ex a b #r. RevKeys(a, b) @ r)"
+
+lemma client_error_authentic:
+  "All C kcs ksc cd psk #i. ClientGotError(C, <kcs, ksc>, cd, psk) @ i
+     ==> (Ex #j. ErrorSent(<kcs, ksc>, cd) @ j & j < i) | (Ex #r. RevKeys(kcs, ksc) @ r)"
+
+end

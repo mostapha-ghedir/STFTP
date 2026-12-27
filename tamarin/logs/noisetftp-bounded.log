@@ -1,0 +1,2118 @@
+maude tool: 'maude'
+ checking version: 3.5.1. OK.
+ checking installation: OK.
+[Theory NoiseTFTP_RecordLayerBounded] Theory loaded
+[Theory NoiseTFTP_RecordLayerBounded] Theory translated
+[Theory NoiseTFTP_RecordLayerBounded] Theory closed
+[Saturating Sources] Step 1 (Max 5)
+[Saturating Sources] Done
+theory NoiseTFTP_RecordLayerBounded
+
+begin
+
+// Function signature and definition of the equational theory E
+
+functions: fst/1, h/1, neg/1, pair/2, sdec/2, senc/2, snd/1, w/1
+equations:
+    fst(<x.1, x.2>) = x.1,
+    sdec(senc(x.1, x.2), x.2) = x.1,
+    snd(<x.1, x.2>) = x.2
+
+macros: ack( k, n ) =  <'ACK', w(n), 
+                        senc(<'hdr', 'ACK', w(n), 'empty'>, <k, 'ACK', n>)>,
+        data( k, n, d ) =  <'DATA', w(n), 
+                            senc(<'hdr', 'DATA', w(n), d>, <k, 'DATA', n>)>,
+        err( k, cd ) =  <'ERROR', cd, 
+                         senc(<'hdr', 'ERROR', cd, 'msg'>, <k, 'ERROR', '0'>)>
+
+rule (modulo E) Ops:
+   [ ]
+  --[ OnlyOnce( 'ops' ) ]->
+   [
+   !Op( 'RRQ' ), !Op( 'WRQ' ), !Next( '0', '1' ), !Next( '1', '2' ),
+   !Next( '2', '3' ), !Next( '3', '4' )
+   ]
+
+  /* has exactly the trivial AC variant */
+
+restriction once:
+  "∀ x #i #j. ((OnlyOnce( x ) @ #i) ∧ (OnlyOnce( x ) @ #j)) ⇒ (#i = #j)"
+  // safety formula
+
+  /*
+  expanded formula:
+  "∀ x #i #j. ((OnlyOnce( x ) @ #i) ∧ (OnlyOnce( x ) @ #j)) ⇒ (#i = #j)"
+  */
+
+rule (modulo E) Session_Ok:
+   [
+   !Op( op ), Fr( ~psk ), Fr( ~kcs ), Fr( ~ksc ), Fr( ~name ), Fr( ~opts ),
+   Fr( ~E ), Fr( ~G )
+   ]
+  --[ NewSession( ), KeyPairMade( ~kcs, ~ksc ) ]->
+   [
+   Server1( $S, $C, op, ~psk, ~kcs, ~ksc, ~name, ~opts, 'ok' ),
+   Client0( $C, $S, op, ~psk, ~kcs, ~ksc, ~E, ~G ), !KeyPair( ~kcs, ~ksc )
+   ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Session_Bad:
+   [
+   !Op( op ), Fr( ~psk ), Fr( ~kcs ), Fr( ~ksc ), Fr( ~name ), Fr( ~opts ),
+   Fr( ~E ), Fr( ~G )
+   ]
+  --[ NewSession( ), KeyPairMade( ~kcs, ~ksc ) ]->
+   [
+   Server1( $S, $C, op, ~psk, ~kcs, ~ksc, ~name, ~opts, 'bad' ),
+   Client0( $C, $S, op, ~psk, ~kcs, ~ksc, ~E, ~G ), !KeyPair( ~kcs, ~ksc )
+   ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Reveal_Keys:
+   [ !KeyPair( kcs, ksc ) ]
+  --[ RevKeys( kcs, ksc ) ]->
+   [ Out( kcs ), Out( ksc ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Client_Start_Read:
+   [ Client0( $C, $S, 'RRQ', psk, kcs, ksc, E, G ) ]
+  --[ Sealed( kcs, 'ACK', '0', 'empty' ), ClientProof( <kcs, ksc> ) ]->
+   [ CRead( $C, $S, psk, kcs, ksc, '1' ), Out( ack(kcs, '0') ) ]
+
+  /*
+  rule (modulo AC) Client_Start_Read:
+     [ Client0( $C, $S, 'RRQ', psk, kcs, ksc, E, G ) ]
+    --[ Sealed( kcs, 'ACK', '0', 'empty' ), ClientProof( <kcs, ksc> ) ]->
+     [
+     CRead( $C, $S, psk, kcs, ksc, '1' ),
+     Out( <'ACK', w('0'), 
+           senc(<'hdr', 'ACK', w('0'), 'empty'>, <kcs, 'ACK', '0'>)>
+     )
+     ]
+  */
+
+rule (modulo E) Client_Start_Write:
+   [ Client0( $C, $S, 'WRQ', psk, kcs, ksc, E, G ), Fr( ~file ) ]
+  --[
+  Sealed( kcs, 'DATA', '1', ~file ), ClientProof( <kcs, ksc> ),
+  Uploaded( $C, <kcs, ksc>, '1', ~file, psk, E, G )
+  ]->
+   [
+   CWrite( $C, $S, psk, kcs, ksc, '1', E, G ), Out( data(kcs, '1', ~file) )
+   ]
+
+  /*
+  rule (modulo AC) Client_Start_Write:
+     [ Client0( $C, $S, 'WRQ', psk, kcs, ksc, E, G ), Fr( ~file ) ]
+    --[
+    Sealed( kcs, 'DATA', '1', ~file ), ClientProof( <kcs, ksc> ),
+    Uploaded( $C, <kcs, ksc>, '1', ~file, psk, E, G )
+    ]->
+     [
+     CWrite( $C, $S, psk, kcs, ksc, '1', E, G ),
+     Out( <'DATA', w('1'), 
+           senc(<'hdr', 'DATA', w('1'), ~file>, <kcs, 'DATA', '1'>)>
+     )
+     ]
+  */
+
+rule (modulo E) Server_Read_First:
+   [
+   Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'ok' ),
+   In( ack(kcs, '0') ), Fr( ~d )
+   ]
+  --[
+  ServerCommit( $S, $C, <'RRQ', kcs, ksc, name, opts>, psk ),
+  Sealed( ksc, 'DATA', '1', ~d ), SentData( $S, <kcs, ksc>, '1', ~d, psk )
+  ]->
+   [ SRead( $S, $C, psk, kcs, ksc, '1' ), Out( data(ksc, '1', ~d) ) ]
+
+  /*
+  rule (modulo AC) Server_Read_First:
+     [
+     Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'ok' ),
+     In( <'ACK', w('0'), 
+          senc(<'hdr', 'ACK', w('0'), 'empty'>, <kcs, 'ACK', '0'>)>
+     ),
+     Fr( ~d )
+     ]
+    --[
+    ServerCommit( $S, $C, <'RRQ', kcs, ksc, name, opts>, psk ),
+    Sealed( ksc, 'DATA', '1', ~d ), SentData( $S, <kcs, ksc>, '1', ~d, psk )
+    ]->
+     [
+     SRead( $S, $C, psk, kcs, ksc, '1' ),
+     Out( <'DATA', w('1'), 
+           senc(<'hdr', 'DATA', w('1'), ~d>, <ksc, 'DATA', '1'>)>
+     )
+     ]
+  */
+
+rule (modulo E) Server_Read_Next:
+   [
+   !Next( n, nn ), SRead( $S, $C, psk, kcs, ksc, n ), In( ack(kcs, n) ),
+   Fr( ~d )
+   ]
+  --[
+  Sealed( ksc, 'DATA', nn, ~d ), SentData( $S, <kcs, ksc>, nn, ~d, psk )
+  ]->
+   [ SRead( $S, $C, psk, kcs, ksc, nn ), Out( data(ksc, nn, ~d) ) ]
+
+  // loop breaker: [1]
+  /*
+  rule (modulo AC) Server_Read_Next:
+     [
+     !Next( n, nn ), SRead( $S, $C, psk, kcs, ksc, n ),
+     In( <'ACK', w(n), senc(<'hdr', 'ACK', w(n), 'empty'>, <kcs, 'ACK', n>)>
+     ),
+     Fr( ~d )
+     ]
+    --[
+    Sealed( ksc, 'DATA', nn, ~d ), SentData( $S, <kcs, ksc>, nn, ~d, psk )
+    ]->
+     [
+     SRead( $S, $C, psk, kcs, ksc, nn ),
+     Out( <'DATA', w(nn), senc(<'hdr', 'DATA', w(nn), ~d>, <ksc, 'DATA', nn>)>
+     )
+     ]
+    // loop breaker: [1]
+  */
+
+rule (modulo E) Client_Read_Data:
+   [
+   !Next( n, nn ), CRead( $C, $S, psk, kcs, ksc, n ), In( data(ksc, n, d) )
+   ]
+  --[
+  Sealed( kcs, 'ACK', n, 'empty' ), Downloaded( $C, <kcs, ksc>, n, d, psk )
+  ]->
+   [ CRead( $C, $S, psk, kcs, ksc, nn ), Out( ack(kcs, n) ) ]
+
+  // loop breaker: [1]
+  /*
+  rule (modulo AC) Client_Read_Data:
+     [
+     !Next( n, nn ), CRead( $C, $S, psk, kcs, ksc, n ),
+     In( <'DATA', w(n), senc(<'hdr', 'DATA', w(n), d>, <ksc, 'DATA', n>)> )
+     ]
+    --[
+    Sealed( kcs, 'ACK', n, 'empty' ), Downloaded( $C, <kcs, ksc>, n, d, psk )
+    ]->
+     [
+     CRead( $C, $S, psk, kcs, ksc, nn ),
+     Out( <'ACK', w(n), senc(<'hdr', 'ACK', w(n), 'empty'>, <kcs, 'ACK', n>)>
+     )
+     ]
+    // loop breaker: [1]
+  */
+
+rule (modulo E) Server_Write_First:
+   [
+   Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'ok' ),
+   In( data(kcs, '1', f) )
+   ]
+  --[
+  ServerCommit( $S, $C, <'WRQ', kcs, ksc, name, opts>, psk ),
+  Sealed( ksc, 'ACK', '1', 'empty' ), Stored( $S, <kcs, ksc>, '1', f, psk )
+  ]->
+   [ SWrite( $S, $C, psk, kcs, ksc, '2' ), Out( ack(ksc, '1') ) ]
+
+  /*
+  rule (modulo AC) Server_Write_First:
+     [
+     Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'ok' ),
+     In( <'DATA', w('1'), senc(<'hdr', 'DATA', w('1'), f>, <kcs, 'DATA', '1'>)
+         >
+     )
+     ]
+    --[
+    ServerCommit( $S, $C, <'WRQ', kcs, ksc, name, opts>, psk ),
+    Sealed( ksc, 'ACK', '1', 'empty' ), Stored( $S, <kcs, ksc>, '1', f, psk )
+    ]->
+     [
+     SWrite( $S, $C, psk, kcs, ksc, '2' ),
+     Out( <'ACK', w('1'), 
+           senc(<'hdr', 'ACK', w('1'), 'empty'>, <ksc, 'ACK', '1'>)>
+     )
+     ]
+  */
+
+rule (modulo E) Server_Write_Next:
+   [
+   !Next( n, nn ), SWrite( $S, $C, psk, kcs, ksc, n ), In( data(kcs, n, f) )
+   ]
+  --[ Sealed( ksc, 'ACK', n, 'empty' ), Stored( $S, <kcs, ksc>, n, f, psk )
+  ]->
+   [ SWrite( $S, $C, psk, kcs, ksc, nn ), Out( ack(ksc, n) ) ]
+
+  // loop breaker: [1]
+  /*
+  rule (modulo AC) Server_Write_Next:
+     [
+     !Next( n, nn ), SWrite( $S, $C, psk, kcs, ksc, n ),
+     In( <'DATA', w(n), senc(<'hdr', 'DATA', w(n), f>, <kcs, 'DATA', n>)> )
+     ]
+    --[ Sealed( ksc, 'ACK', n, 'empty' ), Stored( $S, <kcs, ksc>, n, f, psk )
+    ]->
+     [
+     SWrite( $S, $C, psk, kcs, ksc, nn ),
+     Out( <'ACK', w(n), senc(<'hdr', 'ACK', w(n), 'empty'>, <ksc, 'ACK', n>)>
+     )
+     ]
+    // loop breaker: [1]
+  */
+
+rule (modulo E) Client_Write_Next:
+   [
+   !Next( n, nn ), CWrite( $C, $S, psk, kcs, ksc, n, E, G ),
+   In( ack(ksc, n) ), Fr( ~file )
+   ]
+  --[
+  Sealed( kcs, 'DATA', nn, ~file ),
+  Uploaded( $C, <kcs, ksc>, nn, ~file, psk, E, G )
+  ]->
+   [ CWrite( $C, $S, psk, kcs, ksc, nn, E, G ), Out( data(kcs, nn, ~file) )
+   ]
+
+  // loop breaker: [1]
+  /*
+  rule (modulo AC) Client_Write_Next:
+     [
+     !Next( n, nn ), CWrite( $C, $S, psk, kcs, ksc, n, E, G ),
+     In( <'ACK', w(n), senc(<'hdr', 'ACK', w(n), 'empty'>, <ksc, 'ACK', n>)>
+     ),
+     Fr( ~file )
+     ]
+    --[
+    Sealed( kcs, 'DATA', nn, ~file ),
+    Uploaded( $C, <kcs, ksc>, nn, ~file, psk, E, G )
+    ]->
+     [
+     CWrite( $C, $S, psk, kcs, ksc, nn, E, G ),
+     Out( <'DATA', w(nn), 
+           senc(<'hdr', 'DATA', w(nn), ~file>, <kcs, 'DATA', nn>)>
+     )
+     ]
+    // loop breaker: [1]
+  */
+
+rule (modulo E) Server_Error_Read:
+   [
+   Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'bad' ),
+   In( ack(kcs, '0') )
+   ]
+  --[
+  ServerCommit( $S, $C, <'RRQ', kcs, ksc, name, opts>, psk ),
+  Sealed( ksc, 'ERROR', '0', $code ), ErrorSent( <kcs, ksc>, $code )
+  ]->
+   [ Out( err(ksc, $code) ) ]
+
+  /*
+  rule (modulo AC) Server_Error_Read:
+     [
+     Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'bad' ),
+     In( <'ACK', w('0'), 
+          senc(<'hdr', 'ACK', w('0'), 'empty'>, <kcs, 'ACK', '0'>)>
+     )
+     ]
+    --[
+    ServerCommit( $S, $C, <'RRQ', kcs, ksc, name, opts>, psk ),
+    Sealed( ksc, 'ERROR', '0', $code ), ErrorSent( <kcs, ksc>, $code )
+    ]->
+     [
+     Out( <'ERROR', $code, 
+           senc(<'hdr', 'ERROR', $code, 'msg'>, <ksc, 'ERROR', '0'>)>
+     )
+     ]
+  */
+
+rule (modulo E) Server_Error_Write:
+   [
+   Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'bad' ),
+   In( data(kcs, '1', f) )
+   ]
+  --[
+  ServerCommit( $S, $C, <'WRQ', kcs, ksc, name, opts>, psk ),
+  Sealed( ksc, 'ERROR', '0', $code ), ErrorSent( <kcs, ksc>, $code )
+  ]->
+   [ Out( err(ksc, $code) ) ]
+
+  /*
+  rule (modulo AC) Server_Error_Write:
+     [
+     Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'bad' ),
+     In( <'DATA', w('1'), senc(<'hdr', 'DATA', w('1'), f>, <kcs, 'DATA', '1'>)
+         >
+     )
+     ]
+    --[
+    ServerCommit( $S, $C, <'WRQ', kcs, ksc, name, opts>, psk ),
+    Sealed( ksc, 'ERROR', '0', $code ), ErrorSent( <kcs, ksc>, $code )
+    ]->
+     [
+     Out( <'ERROR', $code, 
+           senc(<'hdr', 'ERROR', $code, 'msg'>, <ksc, 'ERROR', '0'>)>
+     )
+     ]
+  */
+
+rule (modulo E) Client_Error_Read:
+   [ CRead( $C, $S, psk, kcs, ksc, n ), In( err(ksc, cd) ) ]
+  --[ ClientGotError( $C, <kcs, ksc>, cd, psk ) ]->
+   [ ]
+
+  /*
+  rule (modulo AC) Client_Error_Read:
+     [
+     CRead( $C, $S, psk, kcs, ksc, n ),
+     In( <'ERROR', cd, senc(<'hdr', 'ERROR', cd, 'msg'>, <ksc, 'ERROR', '0'>)>
+     )
+     ]
+    --[ ClientGotError( $C, <kcs, ksc>, cd, psk ) ]->
+     [ ]
+  */
+
+rule (modulo E) Client_Error_Write:
+   [ CWrite( $C, $S, psk, kcs, ksc, n, E, G ), In( err(ksc, cd) ) ]
+  --[ ClientGotError( $C, <kcs, ksc>, cd, psk ) ]->
+   [ ]
+
+  /*
+  rule (modulo AC) Client_Error_Write:
+     [
+     CWrite( $C, $S, psk, kcs, ksc, n, E, G ),
+     In( <'ERROR', cd, senc(<'hdr', 'ERROR', cd, 'msg'>, <ksc, 'ERROR', '0'>)>
+     )
+     ]
+    --[ ClientGotError( $C, <kcs, ksc>, cd, psk ) ]->
+     [ ]
+  */
+
+lemma kcs_secret [reuse]:
+  all-traces
+  "∀ kcs ksc #i #k.
+    ((KeyPairMade( kcs, ksc ) @ #i) ∧ (K( kcs ) @ #k)) ⇒
+    (∃ #r. RevKeys( kcs, ksc ) @ #r)"
+/*
+guarded formula characterizing all counter-examples:
+"∃ kcs ksc #i #k.
+  (KeyPairMade( kcs, ksc ) @ #i) ∧ (K( kcs ) @ #k)
+ ∧
+  ∀ #r. (RevKeys( kcs, ksc ) @ #r) ⇒ ⊥"
+*/
+simplify
+solve( KeyPairMade( kcs, ksc ) @ #i )
+  case Session_Bad
+  solve( !Op( op ) ▶₀ #i )
+    case Ops_case_1
+    solve( !KU( ~kcs ) @ #vk )
+      case Reveal_Keys
+      by contradiction /* from formulas */
+    qed
+  next
+    case Ops_case_2
+    solve( !KU( ~kcs ) @ #vk )
+      case Reveal_Keys
+      by contradiction /* from formulas */
+    qed
+  qed
+next
+  case Session_Ok
+  solve( !Op( op ) ▶₀ #i )
+    case Ops_case_1
+    solve( !KU( ~kcs ) @ #vk )
+      case Reveal_Keys
+      by contradiction /* from formulas */
+    qed
+  next
+    case Ops_case_2
+    solve( !KU( ~kcs ) @ #vk )
+      case Reveal_Keys
+      by contradiction /* from formulas */
+    qed
+  qed
+qed
+
+lemma ksc_secret [reuse]:
+  all-traces
+  "∀ kcs ksc #i #k.
+    ((KeyPairMade( kcs, ksc ) @ #i) ∧ (K( ksc ) @ #k)) ⇒
+    (∃ #r. RevKeys( kcs, ksc ) @ #r)"
+/*
+guarded formula characterizing all counter-examples:
+"∃ kcs ksc #i #k.
+  (KeyPairMade( kcs, ksc ) @ #i) ∧ (K( ksc ) @ #k)
+ ∧
+  ∀ #r. (RevKeys( kcs, ksc ) @ #r) ⇒ ⊥"
+*/
+simplify
+solve( KeyPairMade( kcs, ksc ) @ #i )
+  case Session_Bad
+  solve( !Op( op ) ▶₀ #i )
+    case Ops_case_1
+    solve( !KU( ~ksc ) @ #vk )
+      case Reveal_Keys
+      by contradiction /* from formulas */
+    qed
+  next
+    case Ops_case_2
+    solve( !KU( ~ksc ) @ #vk )
+      case Reveal_Keys
+      by contradiction /* from formulas */
+    qed
+  qed
+next
+  case Session_Ok
+  solve( !Op( op ) ▶₀ #i )
+    case Ops_case_1
+    solve( !KU( ~ksc ) @ #vk )
+      case Reveal_Keys
+      by contradiction /* from formulas */
+    qed
+  next
+    case Ops_case_2
+    solve( !KU( ~ksc ) @ #vk )
+      case Reveal_Keys
+      by contradiction /* from formulas */
+    qed
+  qed
+qed
+
+lemma executable_read:
+  exists-trace
+  "∃ C sid d k #i.
+    (Downloaded( C, sid, '3', d, k ) @ #i) ∧
+    (¬(∃ a b #r. RevKeys( a, b ) @ #r))"
+/*
+guarded formula characterizing all satisfying traces:
+"∃ C sid d k #i.
+  (Downloaded( C, sid, '3', d, k ) @ #i)
+ ∧
+  ∀ a b #r. (RevKeys( a, b ) @ #r) ⇒ ⊥"
+*/
+simplify
+solve( !Next( '3', nn ) ▶₀ #i )
+  case Ops
+  solve( CRead( $C, $S, k, kcs, ksc, '3' ) ▶₁ #i )
+    case Client_Read_Data
+    solve( CRead( $C, $S, k, kcs, ksc, '2' ) ▶₁ #vr.1 )
+      case Client_Read_Data
+      solve( CRead( $C, $S, k, kcs, ksc, '1' ) ▶₁ #vr.2 )
+        case Client_Start_Read_case_1
+        solve( !KU( senc(<'hdr', 'DATA', w('3'), d>, <~ksc, 'DATA', '3'>)
+               ) @ #vk.6 )
+          case Server_Read_Next
+          solve( !KU( senc(<'hdr', 'DATA', w('2'), d.1>, <~ksc, 'DATA', '2'>)
+                 ) @ #vk.10 )
+            case Server_Read_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), d.2>, <~ksc, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Server_Read_First
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_First
+                  solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '1' ) ▶₁ #vr.14 )
+                    case Server_Read_First
+                    solve( !KU( w('3') ) @ #vk.10 )
+                      case c_w
+                      solve( !KU( w('2') ) @ #vk.11 )
+                        case c_w
+                        solve( !KU( w('1') ) @ #vk.14 )
+                          case c_w
+                          solve( !KU( w('0') ) @ #vk.22 )
+                            case c_w
+                            solve( !KU( senc(<'hdr', 'ACK', w('2'), 'empty'>, <~kcs, 'ACK', '2'>)
+                                   ) @ #vk.20 )
+                              case Client_Read_Data
+                              solve( CRead( $C.1, $S.1, psk.1, ~kcs, ksc.1, '2' ) ▶₁ #vr.14 )
+                                case Client_Read_Data
+                                solve( CRead( $C.1, $S.1, psk.1, ~kcs, ksc.1, '1' ) ▶₁ #vr.17 )
+                                  case Client_Start_Read
+                                  solve( !KU( senc(<'hdr', 'ACK', w('1'), 'empty'>, <~kcs, 'ACK', '1'>)
+                                         ) @ #vk.22 )
+                                    case Client_Read_Data
+                                    solve( CRead( $C.1, $S.1, psk.1, ~kcs, ksc.1, '1' ) ▶₁ #vr.16 )
+                                      case Client_Start_Read
+                                      solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>, <~kcs, 'ACK', '0'>)
+                                             ) @ #vk.23 )
+                                        case Client_Start_Read
+                                        SOLVED // trace found
+                                      qed
+                                    qed
+                                  qed
+                                qed
+                              qed
+                            qed
+                          qed
+                        qed
+                      qed
+                    qed
+                  qed
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma executable_write:
+  exists-trace
+  "∃ S sid f k #i.
+    (Stored( S, sid, '3', f, k ) @ #i) ∧ (¬(∃ a b #r. RevKeys( a, b ) @ #r))"
+/*
+guarded formula characterizing all satisfying traces:
+"∃ S sid f k #i.
+  (Stored( S, sid, '3', f, k ) @ #i)
+ ∧
+  ∀ a b #r. (RevKeys( a, b ) @ #r) ⇒ ⊥"
+*/
+simplify
+solve( Stored( S, sid, '3', f, k ) @ #i )
+  case Server_Write_Next
+  solve( !Next( '3', nn ) ▶₀ #i )
+    case Ops
+    solve( SWrite( $S, $C, k, kcs, ksc, '3' ) ▶₁ #i )
+      case Server_Write_Next
+      solve( SWrite( $S, $C, k, kcs, ksc, '2' ) ▶₁ #vr.1 )
+        case Server_Write_First
+        solve( !KU( senc(<'hdr', 'DATA', w('3'), f>, <~kcs, 'DATA', '3'>)
+               ) @ #vk.6 )
+          case Client_Write_Next
+          solve( !KU( senc(<'hdr', 'DATA', w('2'), f>, <~kcs, 'DATA', '2'>)
+                 ) @ #vk.10 )
+            case Client_Write_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), f>, <~kcs, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Start_Write
+              solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.4 )
+                case Client_Write_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.2, '1', E.2, G.2 ) ▶₁ #vr.7 )
+                  case Client_Start_Write
+                  solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '1', E.1, G.1
+                         ) ▶₁ #vr.13 )
+                    case Client_Start_Write
+                    solve( !KU( w('3') ) @ #vk.10 )
+                      case c_w
+                      solve( !KU( w('2') ) @ #vk.11 )
+                        case c_w
+                        solve( !KU( w('1') ) @ #vk.14 )
+                          case c_w
+                          solve( !KU( senc(<'hdr', 'ACK', w('2'), 'empty'>, <~ksc, 'ACK', '2'>)
+                                 ) @ #vk.18 )
+                            case Server_Write_Next
+                            solve( SWrite( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.13 )
+                              case Server_Write_First
+                              solve( !KU( senc(<'hdr', 'ACK', w('1'), 'empty'>, <~ksc, 'ACK', '1'>)
+                                     ) @ #vk.19 )
+                                case Server_Write_First
+                                SOLVED // trace found
+                              qed
+                            qed
+                          qed
+                        qed
+                      qed
+                    qed
+                  qed
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma executable_error:
+  exists-trace
+  "∃ C sid cd k #i.
+    (ClientGotError( C, sid, cd, k ) @ #i) ∧
+    (¬(∃ a b #r. RevKeys( a, b ) @ #r))"
+/*
+guarded formula characterizing all satisfying traces:
+"∃ C sid cd k #i.
+  (ClientGotError( C, sid, cd, k ) @ #i)
+ ∧
+  ∀ a b #r. (RevKeys( a, b ) @ #r) ⇒ ⊥"
+*/
+simplify
+solve( ClientGotError( C, sid, cd, k ) @ #i )
+  case Client_Error_Read
+  solve( CRead( $C, $S, k, kcs, ksc, n ) ▶₀ #i )
+    case Client_Start_Read_case_2
+    solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+           ) @ #vk.4 )
+      case Server_Error_Read
+      solve( !KU( w('0') ) @ #vk.8 )
+        case c_w
+        solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>, <~kcs, 'ACK', '0'>)
+               ) @ #vk.9 )
+          case Client_Start_Read
+          SOLVED // trace found
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma download_authentic:
+  all-traces
+  "∀ C kcs ksc n d psk #i.
+    (Downloaded( C, <kcs, ksc>, n, d, psk ) @ #i) ⇒
+    ((∃ S #j. (SentData( S, <kcs, ksc>, n, d, psk ) @ #j) ∧ (#j < #i)) ∨
+     (∃ #r. RevKeys( kcs, ksc ) @ #r))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ C kcs ksc n d psk #i.
+  (Downloaded( C, <kcs, ksc>, n, d, psk ) @ #i)
+ ∧
+  (∀ S #j. (SentData( S, <kcs, ksc>, n, d, psk ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ #r. (RevKeys( kcs, ksc ) @ #r) ⇒ ⊥)"
+*/
+simplify
+solve( !Next( n, nn ) ▶₀ #i )
+  case Ops_case_1
+  by solve( CRead( $C, $S, psk, kcs, ksc, '0' ) ▶₁ #i )
+next
+  case Ops_case_2
+  solve( CRead( $C, $S, psk, kcs, ksc, '1' ) ▶₁ #i )
+    case Client_Read_Data
+    by solve( CRead( $C, $S, psk, kcs, ksc, '0' ) ▶₁ #vr.1 )
+  next
+    case Client_Start_Read_case_1
+    solve( !KU( senc(<'hdr', 'DATA', w('1'), d>, <~ksc, 'DATA', '1'>)
+           ) @ #vk.4 )
+      case Client_Write_Next
+      by solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '0', E.1, G.1
+                ) ▶₁ #vr.3 )
+    next
+      case Server_Read_First
+      by contradiction /* from formulas */
+    next
+      case Server_Read_Next
+      by solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '0' ) ▶₁ #vr.3 )
+    next
+      case c_senc
+      solve( !KU( ~ksc ) @ #vk.12 )
+        case Reveal_Keys
+        by contradiction /* from formulas */
+      qed
+    qed
+  next
+    case Client_Start_Read_case_2
+    solve( !KU( senc(<'hdr', 'DATA', w('1'), d>, <~ksc, 'DATA', '1'>)
+           ) @ #vk.4 )
+      case Client_Write_Next
+      by solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '0', E.1, G.1
+                ) ▶₁ #vr.3 )
+    next
+      case Server_Read_Next
+      by solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '0' ) ▶₁ #vr.3 )
+    next
+      case c_senc
+      solve( !KU( ~ksc ) @ #vk.12 )
+        case Reveal_Keys
+        by contradiction /* from formulas */
+      qed
+    qed
+  qed
+next
+  case Ops_case_3
+  solve( CRead( $C, $S, psk, kcs, ksc, '2' ) ▶₁ #i )
+    case Client_Read_Data
+    solve( CRead( $C, $S, psk, kcs, ksc, '1' ) ▶₁ #vr.1 )
+      case Client_Read_Data
+      by solve( CRead( $C, $S, psk, kcs, ksc, '0' ) ▶₁ #vr.2 )
+    next
+      case Client_Start_Read_case_1
+      solve( !KU( senc(<'hdr', 'DATA', w('2'), d>, <~ksc, 'DATA', '2'>)
+             ) @ #vk.5 )
+        case Client_Write_Next
+        solve( !KU( senc(<'hdr', 'DATA', w('1'), d>, <~ksc, 'DATA', '1'>)
+               ) @ #vk.9 )
+          case Client_Write_Next
+          solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.4 )
+            case Client_Write_Next
+            by solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.2, '0', E.2, G.2
+                      ) ▶₁ #vr.7 )
+          qed
+        next
+          case Server_Read_First
+          solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.4 )
+            case Client_Write_Next
+            by solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '0', E.1, G.1
+                      ) ▶₁ #vr.10 )
+          qed
+        next
+          case Server_Read_Next
+          solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.4 )
+            case Client_Write_Next
+            by solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~ksc, '0' ) ▶₁ #vr.7 )
+          qed
+        next
+          case c_senc
+          solve( !KU( ~ksc ) @ #vk.20 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case Server_Read_Next
+        solve( !KU( senc(<'hdr', 'DATA', w('1'), d.1>, <~ksc, 'DATA', '1'>)
+               ) @ #vk.9 )
+          case Client_Write_Next
+          solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '1' ) ▶₁ #vr.4 )
+            case Server_Read_First
+            by contradiction /* from formulas */
+          next
+            case Server_Read_Next
+            by solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.1, '0', E.1, G.1
+                      ) ▶₁ #vr.7 )
+          qed
+        next
+          case Server_Read_First
+          solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '1' ) ▶₁ #vr.4 )
+            case Server_Read_First
+            by contradiction /* from formulas */
+          next
+            case Server_Read_Next
+            by solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '0' ) ▶₁ #vr.10 )
+          qed
+        next
+          case Server_Read_Next
+          solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '1' ) ▶₁ #vr.4 )
+            case Server_Read_First
+            by contradiction /* from formulas */
+          next
+            case Server_Read_Next
+            by solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~ksc, '0' ) ▶₁ #vr.7 )
+          qed
+        next
+          case c_senc
+          solve( !KU( ~ksc ) @ #vk.20 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( ~ksc ) @ #vk.16 )
+          case Reveal_Keys
+          by contradiction /* from formulas */
+        qed
+      qed
+    next
+      case Client_Start_Read_case_2
+      solve( !KU( senc(<'hdr', 'DATA', w('2'), d>, <~ksc, 'DATA', '2'>)
+             ) @ #vk.5 )
+        case Client_Write_Next
+        solve( !KU( senc(<'hdr', 'DATA', w('1'), d>, <~ksc, 'DATA', '1'>)
+               ) @ #vk.9 )
+          case Client_Write_Next
+          solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.4 )
+            case Client_Write_Next
+            by solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.2, '0', E.2, G.2
+                      ) ▶₁ #vr.7 )
+          qed
+        next
+          case Server_Read_Next
+          solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.4 )
+            case Client_Write_Next
+            by solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~ksc, '0' ) ▶₁ #vr.7 )
+          qed
+        next
+          case c_senc
+          solve( !KU( ~ksc ) @ #vk.20 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case Server_Read_Next
+        solve( !KU( senc(<'hdr', 'DATA', w('1'), d.1>, <~ksc, 'DATA', '1'>)
+               ) @ #vk.9 )
+          case Client_Write_Next
+          solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '1' ) ▶₁ #vr.4 )
+            case Server_Read_Next
+            by solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.1, '0', E.1, G.1
+                      ) ▶₁ #vr.7 )
+          qed
+        next
+          case Server_Read_Next
+          solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '1' ) ▶₁ #vr.4 )
+            case Server_Read_Next
+            by solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~ksc, '0' ) ▶₁ #vr.7 )
+          qed
+        next
+          case c_senc
+          solve( !KU( ~ksc ) @ #vk.20 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( ~ksc ) @ #vk.16 )
+          case Reveal_Keys
+          by contradiction /* from formulas */
+        qed
+      qed
+    qed
+  qed
+next
+  case Ops_case_4
+  solve( CRead( $C, $S, psk, kcs, ksc, '3' ) ▶₁ #i )
+    case Client_Read_Data
+    solve( CRead( $C, $S, psk, kcs, ksc, '2' ) ▶₁ #vr.1 )
+      case Client_Read_Data
+      solve( CRead( $C, $S, psk, kcs, ksc, '1' ) ▶₁ #vr.2 )
+        case Client_Read_Data
+        by solve( CRead( $C, $S, psk, kcs, ksc, '0' ) ▶₁ #vr.3 )
+      next
+        case Client_Start_Read_case_1
+        solve( !KU( senc(<'hdr', 'DATA', w('3'), d>, <~ksc, 'DATA', '3'>)
+               ) @ #vk.6 )
+          case Client_Write_Next
+          solve( !KU( senc(<'hdr', 'DATA', w('2'), d>, <~ksc, 'DATA', '2'>)
+                 ) @ #vk.10 )
+            case Client_Write_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), d>, <~ksc, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Write_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.5 )
+                case Client_Write_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.2, '1', E.2, G.2 ) ▶₁ #vr.8 )
+                  case Client_Write_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~ksc, ksc.3, '0', E.3, G.3
+                            ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case Server_Read_First
+              solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.5 )
+                case Client_Write_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.2, '1', E.2, G.2 ) ▶₁ #vr.8 )
+                  case Client_Write_Next
+                  solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '1', E.1, G.1
+                         ) ▶₁ #vr.14 )
+                    case Client_Write_Next
+                    by solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.2, '0', E.2, G.2
+                              ) ▶₁ #vr.15 )
+                  qed
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.5 )
+                case Client_Write_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.2, '1', E.2, G.2 ) ▶₁ #vr.8 )
+                  case Client_Write_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.1, ~ksc, '0' ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~ksc ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case Server_Read_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), d.1>, <~ksc, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Write_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.5 )
+                case Client_Write_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_First
+                  by solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.2, '0', E.2, G.2
+                            ) ▶₁ #vr.11 )
+                next
+                  case Server_Read_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~ksc, ksc.2, '0', E.2, G.2
+                            ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case Server_Read_First
+              solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.5 )
+                case Client_Write_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_First
+                  solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '1', E.1, G.1
+                         ) ▶₁ #vr.14 )
+                    case Client_Write_Next
+                    by solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '0', E.1, G.1
+                              ) ▶₁ #vr.15 )
+                  qed
+                next
+                  case Server_Read_Next
+                  solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '1', E.1, G.1
+                         ) ▶₁ #vr.14 )
+                    case Client_Write_Next
+                    by solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~ksc, '0' ) ▶₁ #vr.15 )
+                  qed
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.5 )
+                case Client_Write_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_First
+                  by solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~ksc, '0' ) ▶₁ #vr.11 )
+                next
+                  case Server_Read_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.2, ~ksc, '0' ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~ksc ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case c_senc
+            solve( !KU( ~ksc ) @ #vk.24 )
+              case Reveal_Keys
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case Server_Read_Next
+          solve( !KU( senc(<'hdr', 'DATA', w('2'), d.1>, <~ksc, 'DATA', '2'>)
+                 ) @ #vk.10 )
+            case Client_Write_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), d.1>, <~ksc, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Write_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.8 )
+                  case Client_Write_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~ksc, ksc.2, '0', E.2, G.2
+                            ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case Server_Read_First
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.8 )
+                  case Client_Write_Next
+                  solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '1' ) ▶₁ #vr.14 )
+                    case Server_Read_First
+                    by contradiction /* from formulas */
+                  next
+                    case Server_Read_Next
+                    by solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.1, '0', E.1, G.1
+                              ) ▶₁ #vr.15 )
+                  qed
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.8 )
+                  case Client_Write_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.2, ~ksc, '0' ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~ksc ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case Server_Read_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), d.2>, <~ksc, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Write_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_First
+                  by solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.1, '0', E.1, G.1
+                            ) ▶₁ #vr.11 )
+                next
+                  case Server_Read_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~ksc, ksc.1, '0', E.1, G.1
+                            ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case Server_Read_First
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_First
+                  solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '1' ) ▶₁ #vr.14 )
+                    case Server_Read_First
+                    by contradiction /* from formulas */
+                  next
+                    case Server_Read_Next
+                    by solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '0' ) ▶₁ #vr.15 )
+                  qed
+                next
+                  case Server_Read_Next
+                  solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '1' ) ▶₁ #vr.14 )
+                    case Server_Read_First
+                    by contradiction /* from formulas */
+                  next
+                    case Server_Read_Next
+                    by solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~ksc, '0' ) ▶₁ #vr.15 )
+                  qed
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_First
+                  by solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~ksc, '0' ) ▶₁ #vr.11 )
+                next
+                  case Server_Read_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.3, ~ksc, '0' ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~ksc ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case c_senc
+            solve( !KU( ~ksc ) @ #vk.24 )
+              case Reveal_Keys
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case c_senc
+          solve( !KU( ~ksc ) @ #vk.20 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case Client_Start_Read_case_2
+        solve( !KU( senc(<'hdr', 'DATA', w('3'), d>, <~ksc, 'DATA', '3'>)
+               ) @ #vk.6 )
+          case Client_Write_Next
+          solve( !KU( senc(<'hdr', 'DATA', w('2'), d>, <~ksc, 'DATA', '2'>)
+                 ) @ #vk.10 )
+            case Client_Write_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), d>, <~ksc, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Write_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.5 )
+                case Client_Write_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.2, '1', E.2, G.2 ) ▶₁ #vr.8 )
+                  case Client_Write_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~ksc, ksc.3, '0', E.3, G.3
+                            ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.5 )
+                case Client_Write_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.2, '1', E.2, G.2 ) ▶₁ #vr.8 )
+                  case Client_Write_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.1, ~ksc, '0' ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~ksc ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case Server_Read_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), d.1>, <~ksc, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Write_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.5 )
+                case Client_Write_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~ksc, ksc.2, '0', E.2, G.2
+                            ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~ksc, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.5 )
+                case Client_Write_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.2, ~ksc, '0' ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~ksc ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case c_senc
+            solve( !KU( ~ksc ) @ #vk.24 )
+              case Reveal_Keys
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case Server_Read_Next
+          solve( !KU( senc(<'hdr', 'DATA', w('2'), d.1>, <~ksc, 'DATA', '2'>)
+                 ) @ #vk.10 )
+            case Client_Write_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), d.1>, <~ksc, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Write_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.8 )
+                  case Client_Write_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~ksc, ksc.2, '0', E.2, G.2
+                            ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~ksc, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.8 )
+                  case Client_Write_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.2, ~ksc, '0' ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~ksc ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case Server_Read_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), d.2>, <~ksc, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Write_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~ksc, ksc.1, '0', E.1, G.1
+                            ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~ksc, '2' ) ▶₁ #vr.5 )
+                case Server_Read_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~ksc, '1' ) ▶₁ #vr.8 )
+                  case Server_Read_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.3, ~ksc, '0' ) ▶₁ #vr.11 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~ksc ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case c_senc
+            solve( !KU( ~ksc ) @ #vk.24 )
+              case Reveal_Keys
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case c_senc
+          solve( !KU( ~ksc ) @ #vk.20 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma upload_authentic:
+  all-traces
+  "∀ S kcs ksc n f psk #i.
+    (Stored( S, <kcs, ksc>, n, f, psk ) @ #i) ⇒
+    ((∃ C E G #j.
+       (Uploaded( C, <kcs, ksc>, n, f, psk, E, G ) @ #j) ∧ (#j < #i)) ∨
+     (∃ #r. RevKeys( kcs, ksc ) @ #r))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S kcs ksc n f psk #i.
+  (Stored( S, <kcs, ksc>, n, f, psk ) @ #i)
+ ∧
+  (∀ C E G #j.
+    (Uploaded( C, <kcs, ksc>, n, f, psk, E, G ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ #r. (RevKeys( kcs, ksc ) @ #r) ⇒ ⊥)"
+*/
+simplify
+solve( Stored( S, <kcs, ksc>, n, f, psk ) @ #i )
+  case Server_Write_First
+  solve( Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'ok' ) ▶₀ #i )
+    case Session_Ok
+    solve( !KU( senc(<'hdr', 'DATA', w('1'), f>, <~kcs, 'DATA', '1'>)
+           ) @ #vk.4 )
+      case Client_Start_Write
+      by contradiction /* from formulas */
+    next
+      case Client_Write_Next
+      by solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '0', E.1, G.1
+                ) ▶₁ #vr.2 )
+    next
+      case Server_Read_Next
+      by solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '0' ) ▶₁ #vr.2 )
+    next
+      case c_senc
+      solve( !KU( ~kcs ) @ #vk.12 )
+        case Reveal_Keys
+        by contradiction /* from formulas */
+      qed
+    qed
+  qed
+next
+  case Server_Write_Next
+  solve( !Next( n, nn ) ▶₀ #i )
+    case Ops_case_1
+    by solve( SWrite( $S, $C, psk, kcs, ksc, '0' ) ▶₁ #i )
+  next
+    case Ops_case_2
+    solve( SWrite( $S, $C, psk, kcs, ksc, '1' ) ▶₁ #i )
+      case Server_Write_Next
+      by solve( SWrite( $S, $C, psk, kcs, ksc, '0' ) ▶₁ #vr.1 )
+    qed
+  next
+    case Ops_case_3
+    solve( SWrite( $S, $C, psk, kcs, ksc, '2' ) ▶₁ #i )
+      case Server_Write_First
+      solve( !KU( senc(<'hdr', 'DATA', w('2'), f>, <~kcs, 'DATA', '2'>)
+             ) @ #vk.5 )
+        case Client_Write_Next
+        solve( !KU( senc(<'hdr', 'DATA', w('1'), f>, <~kcs, 'DATA', '1'>)
+               ) @ #vk.9 )
+          case Client_Start_Write
+          solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.3 )
+            case Client_Start_Write
+            by contradiction /* from formulas */
+          next
+            case Client_Write_Next
+            by solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '0', E.1, G.1
+                      ) ▶₁ #vr.9 )
+          qed
+        next
+          case Client_Write_Next
+          solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.3 )
+            case Client_Start_Write
+            by contradiction /* from formulas */
+          next
+            case Client_Write_Next
+            by solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.2, '0', E.2, G.2
+                      ) ▶₁ #vr.6 )
+          qed
+        next
+          case Server_Read_Next
+          solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.3 )
+            case Client_Start_Write
+            by contradiction /* from formulas */
+          next
+            case Client_Write_Next
+            by solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~kcs, '0' ) ▶₁ #vr.6 )
+          qed
+        next
+          case c_senc
+          solve( !KU( ~kcs ) @ #vk.20 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case Server_Read_Next
+        solve( !KU( senc(<'hdr', 'DATA', w('1'), f>, <~kcs, 'DATA', '1'>)
+               ) @ #vk.9 )
+          case Client_Start_Write
+          solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '1' ) ▶₁ #vr.3 )
+            case Server_Read_Next
+            by solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '0' ) ▶₁ #vr.9 )
+          qed
+        next
+          case Client_Write_Next
+          solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '1' ) ▶₁ #vr.3 )
+            case Server_Read_Next
+            by solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.1, '0', E.1, G.1
+                      ) ▶₁ #vr.6 )
+          qed
+        next
+          case Server_Read_Next
+          solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '1' ) ▶₁ #vr.3 )
+            case Server_Read_Next
+            by solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~kcs, '0' ) ▶₁ #vr.6 )
+          qed
+        next
+          case c_senc
+          solve( !KU( ~kcs ) @ #vk.20 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( ~kcs ) @ #vk.16 )
+          case Reveal_Keys
+          by contradiction /* from formulas */
+        qed
+      qed
+    next
+      case Server_Write_Next
+      solve( SWrite( $S, $C, psk, kcs, ksc, '1' ) ▶₁ #vr.1 )
+        case Server_Write_Next
+        by solve( SWrite( $S, $C, psk, kcs, ksc, '0' ) ▶₁ #vr.2 )
+      qed
+    qed
+  next
+    case Ops_case_4
+    solve( SWrite( $S, $C, psk, kcs, ksc, '3' ) ▶₁ #i )
+      case Server_Write_Next
+      solve( SWrite( $S, $C, psk, kcs, ksc, '2' ) ▶₁ #vr.1 )
+        case Server_Write_First
+        solve( !KU( senc(<'hdr', 'DATA', w('3'), f>, <~kcs, 'DATA', '3'>)
+               ) @ #vk.6 )
+          case Client_Write_Next
+          solve( !KU( senc(<'hdr', 'DATA', w('2'), f>, <~kcs, 'DATA', '2'>)
+                 ) @ #vk.10 )
+            case Client_Write_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), f>, <~kcs, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Start_Write
+              solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.4 )
+                case Client_Write_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.2, '1', E.2, G.2 ) ▶₁ #vr.7 )
+                  case Client_Start_Write
+                  solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '1', E.1, G.1
+                         ) ▶₁ #vr.13 )
+                    case Client_Start_Write
+                    by contradiction /* from formulas */
+                  next
+                    case Client_Write_Next
+                    by solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '0', E.1, G.1
+                              ) ▶₁ #vr.14 )
+                  qed
+                next
+                  case Client_Write_Next
+                  solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '1', E.1, G.1
+                         ) ▶₁ #vr.13 )
+                    case Client_Start_Write
+                    by contradiction /* from formulas */
+                  next
+                    case Client_Write_Next
+                    by solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.2, '0', E.2, G.2
+                              ) ▶₁ #vr.14 )
+                  qed
+                qed
+              qed
+            next
+              case Client_Write_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.4 )
+                case Client_Write_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.2, '1', E.2, G.2 ) ▶₁ #vr.7 )
+                  case Client_Start_Write
+                  by solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.2, '0', E.2, G.2
+                            ) ▶₁ #vr.10 )
+                next
+                  case Client_Write_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~kcs, ksc.3, '0', E.3, G.3
+                            ) ▶₁ #vr.10 )
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.4 )
+                case Client_Write_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.2, '1', E.2, G.2 ) ▶₁ #vr.7 )
+                  case Client_Start_Write
+                  by solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~kcs, '0' ) ▶₁ #vr.10 )
+                next
+                  case Client_Write_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.1, ~kcs, '0' ) ▶₁ #vr.10 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~kcs ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case Server_Read_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), f>, <~kcs, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Start_Write
+              solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.4 )
+                case Client_Write_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~kcs, '1' ) ▶₁ #vr.7 )
+                  case Server_Read_Next
+                  solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '1', E.1, G.1
+                         ) ▶₁ #vr.13 )
+                    case Client_Start_Write
+                    by contradiction /* from formulas */
+                  next
+                    case Client_Write_Next
+                    by solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~kcs, '0' ) ▶₁ #vr.14 )
+                  qed
+                qed
+              qed
+            next
+              case Client_Write_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.4 )
+                case Client_Write_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~kcs, '1' ) ▶₁ #vr.7 )
+                  case Server_Read_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~kcs, ksc.2, '0', E.2, G.2
+                            ) ▶₁ #vr.10 )
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '2', E.1, G.1 ) ▶₁ #vr.4 )
+                case Client_Write_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.1, ~kcs, '1' ) ▶₁ #vr.7 )
+                  case Server_Read_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.2, ~kcs, '0' ) ▶₁ #vr.10 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~kcs ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case c_senc
+            solve( !KU( ~kcs ) @ #vk.24 )
+              case Reveal_Keys
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case Server_Read_Next
+          solve( !KU( senc(<'hdr', 'DATA', w('2'), f>, <~kcs, 'DATA', '2'>)
+                 ) @ #vk.10 )
+            case Client_Write_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), f>, <~kcs, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Start_Write
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '2' ) ▶₁ #vr.4 )
+                case Server_Read_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.7 )
+                  case Client_Start_Write
+                  solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '1' ) ▶₁ #vr.13 )
+                    case Server_Read_Next
+                    by solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '0' ) ▶₁ #vr.14 )
+                  qed
+                next
+                  case Client_Write_Next
+                  solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '1' ) ▶₁ #vr.13 )
+                    case Server_Read_Next
+                    by solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.1, '0', E.1, G.1
+                              ) ▶₁ #vr.14 )
+                  qed
+                qed
+              qed
+            next
+              case Client_Write_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '2' ) ▶₁ #vr.4 )
+                case Server_Read_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.7 )
+                  case Client_Start_Write
+                  by solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.1, '0', E.1, G.1
+                            ) ▶₁ #vr.10 )
+                next
+                  case Client_Write_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~kcs, ksc.2, '0', E.2, G.2
+                            ) ▶₁ #vr.10 )
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '2' ) ▶₁ #vr.4 )
+                case Server_Read_Next
+                solve( CWrite( $C.2, $S.2, psk.2, ~kcs, ksc.1, '1', E.1, G.1 ) ▶₁ #vr.7 )
+                  case Client_Start_Write
+                  by solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~kcs, '0' ) ▶₁ #vr.10 )
+                next
+                  case Client_Write_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.2, ~kcs, '0' ) ▶₁ #vr.10 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~kcs ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case Server_Read_Next
+            solve( !KU( senc(<'hdr', 'DATA', w('1'), f>, <~kcs, 'DATA', '1'>)
+                   ) @ #vk.15 )
+              case Client_Start_Write
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '2' ) ▶₁ #vr.4 )
+                case Server_Read_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~kcs, '1' ) ▶₁ #vr.7 )
+                  case Server_Read_Next
+                  solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '1' ) ▶₁ #vr.13 )
+                    case Server_Read_Next
+                    by solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~kcs, '0' ) ▶₁ #vr.14 )
+                  qed
+                qed
+              qed
+            next
+              case Client_Write_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '2' ) ▶₁ #vr.4 )
+                case Server_Read_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~kcs, '1' ) ▶₁ #vr.7 )
+                  case Server_Read_Next
+                  by solve( CWrite( $C.3, $S.3, psk.3, ~kcs, ksc.1, '0', E.1, G.1
+                            ) ▶₁ #vr.10 )
+                qed
+              qed
+            next
+              case Server_Read_Next
+              solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '2' ) ▶₁ #vr.4 )
+                case Server_Read_Next
+                solve( SRead( $S.2, $C.2, psk.2, kcs.2, ~kcs, '1' ) ▶₁ #vr.7 )
+                  case Server_Read_Next
+                  by solve( SRead( $S.3, $C.3, psk.3, kcs.3, ~kcs, '0' ) ▶₁ #vr.10 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( ~kcs ) @ #vk.27 )
+                case Reveal_Keys
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case c_senc
+            solve( !KU( ~kcs ) @ #vk.24 )
+              case Reveal_Keys
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case c_senc
+          solve( !KU( ~kcs ) @ #vk.20 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case Server_Write_Next
+        solve( SWrite( $S, $C, psk, kcs, ksc, '1' ) ▶₁ #vr.2 )
+          case Server_Write_Next
+          by solve( SWrite( $S, $C, psk, kcs, ksc, '0' ) ▶₁ #vr.3 )
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma write_in_order_2:
+  all-traces
+  "∀ S kcs ksc f psk #i.
+    (Stored( S, <kcs, ksc>, '2', f, psk ) @ #i) ⇒
+    ((∃ f0 #j. (Stored( S, <kcs, ksc>, '1', f0, psk ) @ #j) ∧ (#j < #i)) ∨
+     (∃ #r. RevKeys( kcs, ksc ) @ #r))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S kcs ksc f psk #i.
+  (Stored( S, <kcs, ksc>, '2', f, psk ) @ #i)
+ ∧
+  (∀ f0 #j. (Stored( S, <kcs, ksc>, '1', f0, psk ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ #r. (RevKeys( kcs, ksc ) @ #r) ⇒ ⊥)"
+*/
+simplify
+solve( Stored( S, <kcs, ksc>, '2', f, psk ) @ #i )
+  case Server_Write_Next
+  solve( !Next( '2', nn ) ▶₀ #i )
+    case Ops
+    solve( SWrite( $S, $C, psk, kcs, ksc, '2' ) ▶₁ #i )
+      case Server_Write_First
+      by contradiction /* from formulas */
+    next
+      case Server_Write_Next
+      by contradiction /* from formulas */
+    qed
+  qed
+qed
+
+lemma write_in_order_3:
+  all-traces
+  "∀ S kcs ksc f psk #i.
+    (Stored( S, <kcs, ksc>, '3', f, psk ) @ #i) ⇒
+    ((∃ f0 #j. (Stored( S, <kcs, ksc>, '2', f0, psk ) @ #j) ∧ (#j < #i)) ∨
+     (∃ #r. RevKeys( kcs, ksc ) @ #r))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S kcs ksc f psk #i.
+  (Stored( S, <kcs, ksc>, '3', f, psk ) @ #i)
+ ∧
+  (∀ f0 #j. (Stored( S, <kcs, ksc>, '2', f0, psk ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ #r. (RevKeys( kcs, ksc ) @ #r) ⇒ ⊥)"
+*/
+simplify
+solve( Stored( S, <kcs, ksc>, '3', f, psk ) @ #i )
+  case Server_Write_Next
+  solve( !Next( '3', nn ) ▶₀ #i )
+    case Ops
+    solve( SWrite( $S, $C, psk, kcs, ksc, '3' ) ▶₁ #i )
+      case Server_Write_Next
+      by contradiction /* from formulas */
+    qed
+  qed
+qed
+
+lemma read_in_order_2:
+  all-traces
+  "∀ C kcs ksc d psk #i.
+    (Downloaded( C, <kcs, ksc>, '2', d, psk ) @ #i) ⇒
+    ((∃ d0 #j.
+       (Downloaded( C, <kcs, ksc>, '1', d0, psk ) @ #j) ∧ (#j < #i)) ∨
+     (∃ #r. RevKeys( kcs, ksc ) @ #r))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ C kcs ksc d psk #i.
+  (Downloaded( C, <kcs, ksc>, '2', d, psk ) @ #i)
+ ∧
+  (∀ d0 #j.
+    (Downloaded( C, <kcs, ksc>, '1', d0, psk ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ #r. (RevKeys( kcs, ksc ) @ #r) ⇒ ⊥)"
+*/
+simplify
+solve( !Next( '2', nn ) ▶₀ #i )
+  case Ops
+  solve( CRead( $C, $S, psk, kcs, ksc, '2' ) ▶₁ #i )
+    case Client_Read_Data
+    by contradiction /* from formulas */
+  qed
+qed
+
+lemma read_in_order_3:
+  all-traces
+  "∀ C kcs ksc d psk #i.
+    (Downloaded( C, <kcs, ksc>, '3', d, psk ) @ #i) ⇒
+    ((∃ d0 #j.
+       (Downloaded( C, <kcs, ksc>, '2', d0, psk ) @ #j) ∧ (#j < #i)) ∨
+     (∃ #r. RevKeys( kcs, ksc ) @ #r))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ C kcs ksc d psk #i.
+  (Downloaded( C, <kcs, ksc>, '3', d, psk ) @ #i)
+ ∧
+  (∀ d0 #j.
+    (Downloaded( C, <kcs, ksc>, '2', d0, psk ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ #r. (RevKeys( kcs, ksc ) @ #r) ⇒ ⊥)"
+*/
+simplify
+solve( !Next( '3', nn ) ▶₀ #i )
+  case Ops
+  solve( CRead( $C, $S, psk, kcs, ksc, '3' ) ▶₁ #i )
+    case Client_Read_Data
+    by contradiction /* from formulas */
+  qed
+qed
+
+lemma error_only_after_proof:
+  all-traces
+  "∀ sid cd #i.
+    (ErrorSent( sid, cd ) @ #i) ⇒
+    ((∃ #j. (ClientProof( sid ) @ #j) ∧ (#j < #i)) ∨
+     (∃ a b #r. RevKeys( a, b ) @ #r))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ sid cd #i.
+  (ErrorSent( sid, cd ) @ #i)
+ ∧
+  (∀ #j. (ClientProof( sid ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ a b #r. (RevKeys( a, b ) @ #r) ⇒ ⊥)"
+*/
+simplify
+solve( ErrorSent( sid, cd ) @ #i )
+  case Server_Error_Read
+  solve( Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'bad' ) ▶₀ #i )
+    case Session_Bad
+    solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>, <~kcs, 'ACK', '0'>)
+           ) @ #vk.4 )
+      case Client_Read_Data
+      by solve( CRead( $C.1, $S.1, psk.1, ~kcs, ksc.1, '0' ) ▶₁ #vr.2 )
+    next
+      case Client_Start_Read
+      by contradiction /* from formulas */
+    next
+      case Server_Write_Next
+      by solve( SWrite( $S.1, $C.1, psk.1, kcs.1, ~kcs, '0' ) ▶₁ #vr.2 )
+    next
+      case c_senc
+      solve( !KU( ~kcs ) @ #vk.12 )
+        case Reveal_Keys
+        by contradiction /* from formulas */
+      qed
+    qed
+  qed
+next
+  case Server_Error_Write
+  solve( Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'bad' ) ▶₀ #i )
+    case Session_Bad
+    solve( !KU( senc(<'hdr', 'DATA', w('1'), f>, <~kcs, 'DATA', '1'>)
+           ) @ #vk.4 )
+      case Client_Start_Write
+      by contradiction /* from formulas */
+    next
+      case Client_Write_Next
+      by solve( CWrite( $C.1, $S.1, psk.1, ~kcs, ksc.1, '0', E.1, G.1
+                ) ▶₁ #vr.2 )
+    next
+      case Server_Read_Next
+      by solve( SRead( $S.1, $C.1, psk.1, kcs.1, ~kcs, '0' ) ▶₁ #vr.2 )
+    next
+      case c_senc
+      solve( !KU( ~kcs ) @ #vk.12 )
+        case Reveal_Keys
+        by contradiction /* from formulas */
+      qed
+    qed
+  qed
+qed
+
+lemma client_error_authentic:
+  all-traces
+  "∀ C kcs ksc cd psk #i.
+    (ClientGotError( C, <kcs, ksc>, cd, psk ) @ #i) ⇒
+    ((∃ #j. (ErrorSent( <kcs, ksc>, cd ) @ #j) ∧ (#j < #i)) ∨
+     (∃ #r. RevKeys( kcs, ksc ) @ #r))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ C kcs ksc cd psk #i.
+  (ClientGotError( C, <kcs, ksc>, cd, psk ) @ #i)
+ ∧
+  (∀ #j. (ErrorSent( <kcs, ksc>, cd ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ #r. (RevKeys( kcs, ksc ) @ #r) ⇒ ⊥)"
+*/
+simplify
+solve( ClientGotError( C, <kcs, ksc>, cd, psk ) @ #i )
+  case Client_Error_Read
+  solve( CRead( $C, $S, psk, kcs, ksc, n ) ▶₀ #i )
+    case Client_Read_Data_case_1
+    by solve( CRead( $C, $S, psk, kcs, ksc, '0' ) ▶₁ #vr )
+  next
+    case Client_Read_Data_case_2
+    solve( CRead( $C, $S, psk, kcs, ksc, '1' ) ▶₁ #vr )
+      case Client_Read_Data
+      by solve( CRead( $C, $S, psk, kcs, ksc, '0' ) ▶₁ #vr.2 )
+    next
+      case Client_Start_Read_case_1
+      solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+             ) @ #vk.4 )
+        case c_senc
+        solve( !KU( ~ksc ) @ #vk.17 )
+          case Reveal_Keys
+          by contradiction /* from formulas */
+        qed
+      qed
+    next
+      case Client_Start_Read_case_2
+      solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+             ) @ #vk.4 )
+        case Server_Error_Read
+        by contradiction /* from formulas */
+      next
+        case c_senc
+        solve( !KU( ~ksc ) @ #vk.17 )
+          case Reveal_Keys
+          by contradiction /* from formulas */
+        qed
+      qed
+    qed
+  next
+    case Client_Read_Data_case_3
+    solve( CRead( $C, $S, psk, kcs, ksc, '2' ) ▶₁ #vr )
+      case Client_Read_Data
+      solve( CRead( $C, $S, psk, kcs, ksc, '1' ) ▶₁ #vr.2 )
+        case Client_Read_Data
+        by solve( CRead( $C, $S, psk, kcs, ksc, '0' ) ▶₁ #vr.3 )
+      next
+        case Client_Start_Read_case_1
+        solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+               ) @ #vk.4 )
+          case c_senc
+          solve( !KU( ~ksc ) @ #vk.21 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case Client_Start_Read_case_2
+        solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+               ) @ #vk.4 )
+          case Server_Error_Read
+          by contradiction /* from formulas */
+        next
+          case c_senc
+          solve( !KU( ~ksc ) @ #vk.21 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    qed
+  next
+    case Client_Read_Data_case_4
+    solve( CRead( $C, $S, psk, kcs, ksc, '3' ) ▶₁ #vr )
+      case Client_Read_Data
+      solve( CRead( $C, $S, psk, kcs, ksc, '2' ) ▶₁ #vr.2 )
+        case Client_Read_Data
+        solve( CRead( $C, $S, psk, kcs, ksc, '1' ) ▶₁ #vr.3 )
+          case Client_Read_Data
+          by solve( CRead( $C, $S, psk, kcs, ksc, '0' ) ▶₁ #vr.4 )
+        next
+          case Client_Start_Read_case_1
+          solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+                 ) @ #vk.4 )
+            case c_senc
+            solve( !KU( ~ksc ) @ #vk.25 )
+              case Reveal_Keys
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case Client_Start_Read_case_2
+          solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+                 ) @ #vk.4 )
+            case Server_Error_Read
+            by contradiction /* from formulas */
+          next
+            case c_senc
+            solve( !KU( ~ksc ) @ #vk.25 )
+              case Reveal_Keys
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case Client_Start_Read_case_1
+    solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+           ) @ #vk.4 )
+      case c_senc
+      solve( !KU( ~ksc ) @ #vk.12 )
+        case Reveal_Keys
+        by contradiction /* from formulas */
+      qed
+    qed
+  next
+    case Client_Start_Read_case_2
+    solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+           ) @ #vk.4 )
+      case Server_Error_Read
+      by contradiction /* from formulas */
+    next
+      case c_senc
+      solve( !KU( ~ksc ) @ #vk.12 )
+        case Reveal_Keys
+        by contradiction /* from formulas */
+      qed
+    qed
+  qed
+next
+  case Client_Error_Write
+  solve( CWrite( $C, $S, psk, kcs, ksc, n, E, G ) ▶₀ #i )
+    case Client_Start_Write_case_1
+    solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+           ) @ #vk.4 )
+      case c_senc
+      solve( !KU( ~ksc ) @ #vk.12 )
+        case Reveal_Keys
+        by contradiction /* from formulas */
+      qed
+    qed
+  next
+    case Client_Start_Write_case_2
+    solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+           ) @ #vk.4 )
+      case Server_Error_Write
+      by contradiction /* from formulas */
+    next
+      case c_senc
+      solve( !KU( ~ksc ) @ #vk.12 )
+        case Reveal_Keys
+        by contradiction /* from formulas */
+      qed
+    qed
+  next
+    case Client_Write_Next_case_1
+    by solve( CWrite( $C, $S, psk, kcs, ksc, '0', E, G ) ▶₁ #vr )
+  next
+    case Client_Write_Next_case_2
+    solve( CWrite( $C, $S, psk, kcs, ksc, '1', E, G ) ▶₁ #vr )
+      case Client_Start_Write_case_1
+      solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+             ) @ #vk.4 )
+        case c_senc
+        solve( !KU( ~ksc ) @ #vk.17 )
+          case Reveal_Keys
+          by contradiction /* from formulas */
+        qed
+      qed
+    next
+      case Client_Start_Write_case_2
+      solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+             ) @ #vk.4 )
+        case Server_Error_Write
+        by contradiction /* from formulas */
+      next
+        case c_senc
+        solve( !KU( ~ksc ) @ #vk.17 )
+          case Reveal_Keys
+          by contradiction /* from formulas */
+        qed
+      qed
+    next
+      case Client_Write_Next
+      by solve( CWrite( $C, $S, psk, kcs, ksc, '0', E, G ) ▶₁ #vr.2 )
+    qed
+  next
+    case Client_Write_Next_case_3
+    solve( CWrite( $C, $S, psk, kcs, ksc, '2', E, G ) ▶₁ #vr )
+      case Client_Write_Next
+      solve( CWrite( $C, $S, psk, kcs, ksc, '1', E, G ) ▶₁ #vr.2 )
+        case Client_Start_Write_case_1
+        solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+               ) @ #vk.4 )
+          case c_senc
+          solve( !KU( ~ksc ) @ #vk.21 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case Client_Start_Write_case_2
+        solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+               ) @ #vk.4 )
+          case Server_Error_Write
+          by contradiction /* from formulas */
+        next
+          case c_senc
+          solve( !KU( ~ksc ) @ #vk.21 )
+            case Reveal_Keys
+            by contradiction /* from formulas */
+          qed
+        qed
+      next
+        case Client_Write_Next
+        by solve( CWrite( $C, $S, psk, kcs, ksc, '0', E, G ) ▶₁ #vr.3 )
+      qed
+    qed
+  next
+    case Client_Write_Next_case_4
+    solve( CWrite( $C, $S, psk, kcs, ksc, '3', E, G ) ▶₁ #vr )
+      case Client_Write_Next
+      solve( CWrite( $C, $S, psk, kcs, ksc, '2', E, G ) ▶₁ #vr.2 )
+        case Client_Write_Next
+        solve( CWrite( $C, $S, psk, kcs, ksc, '1', E, G ) ▶₁ #vr.3 )
+          case Client_Start_Write_case_1
+          solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+                 ) @ #vk.4 )
+            case c_senc
+            solve( !KU( ~ksc ) @ #vk.25 )
+              case Reveal_Keys
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case Client_Start_Write_case_2
+          solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>, <~ksc, 'ERROR', '0'>)
+                 ) @ #vk.4 )
+            case Server_Error_Write
+            by contradiction /* from formulas */
+          next
+            case c_senc
+            solve( !KU( ~ksc ) @ #vk.25 )
+              case Reveal_Keys
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case Client_Write_Next
+          by solve( CWrite( $C, $S, psk, kcs, ksc, '0', E, G ) ▶₁ #vr.4 )
+        qed
+      qed
+    qed
+  qed
+qed
+
+/* All wellformedness checks were successful. */
+
+/*
+Generated from:
+Tamarin version 1.12.0
+Maude version 3.5.1
+Git revision: 82780bbaf3328a45f624ddb41e51bf75425f851c (with uncommited changes), branch: master
+Compiled at: 2026-03-07 14:22:39.174278293 UTC
+*/
+
+end
+
+==============================================================================
+summary of summaries:
+
+analyzed: noisetftp-bounded.spthy
+
+  processing time: 30.27s
+  
+  kcs_secret (all-traces): verified (12 steps)
+  ksc_secret (all-traces): verified (12 steps)
+  executable_read (exists-trace): verified (22 steps)
+  executable_write (exists-trace): verified (18 steps)
+  executable_error (exists-trace): verified (7 steps)
+  download_authentic (all-traces): verified (181 steps)
+  upload_authentic (all-traces): verified (116 steps)
+  write_in_order_2 (all-traces): verified (6 steps)
+  write_in_order_3 (all-traces): verified (5 steps)
+  read_in_order_2 (all-traces): verified (4 steps)
+  read_in_order_3 (all-traces): verified (4 steps)
+  error_only_after_proof (all-traces): verified (16 steps)
+  client_error_authentic (all-traces): verified (80 steps)
+
+==============================================================================

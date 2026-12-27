@@ -1,0 +1,5060 @@
+maude tool: 'maude'
+ checking version: 3.5.1. OK.
+ checking installation: OK.
+[Theory NoiseTFTP_Records] Theory loaded
+[Theory NoiseTFTP_Records] Theory translated
+[Theory NoiseTFTP_Records] Theory closed
+[Saturating Sources] Step 1 (Max 5)
+[Saturating Sources] Step 2 (Max 5)
+[Saturating Sources] Done
+theory NoiseTFTP_Records
+
+begin
+
+// Function signature and definition of the equational theory E
+
+builtins: diffie-hellman
+functions: fst/1, h/1, neg/1, pair/2, sdec/2, senc/2, snd/1, succ/1, w/1
+equations:
+    fst(<x.1, x.2>) = x.1,
+    sdec(senc(x.1, x.2), x.2) = x.1,
+    snd(<x.1, x.2>) = x.2
+
+macros: ack( k, n ) =  <'ACK', w(n), 
+                        senc(<'hdr', 'ACK', w(n), 'empty'>, <k, 'ACK', n>)>,
+        data( k, n, d ) =  <'DATA', w(n), 
+                            senc(<'hdr', 'DATA', w(n), d>, <k, 'DATA', n>)>,
+        err( k, cd ) =  <'ERROR', cd, 
+                         senc(<'hdr', 'ERROR', cd, 'msg'>, <k, 'ERROR', '0'>)>
+
+rule (modulo E) Ops:
+   [ ] --[ OnlyOnce( 'ops' ) ]-> [ !Op( 'RRQ' ), !Op( 'WRQ' ) ]
+
+  /* has exactly the trivial AC variant */
+
+restriction once:
+  "∀ x #i #j. ((OnlyOnce( x ) @ #i) ∧ (OnlyOnce( x ) @ #j)) ⇒ (#i = #j)"
+  // safety formula
+
+  /*
+  expanded formula:
+  "∀ x #i #j. ((OnlyOnce( x ) @ #i) ∧ (OnlyOnce( x ) @ #j)) ⇒ (#i = #j)"
+  */
+
+rule (modulo E) Provision:
+   [ Fr( ~psk ), Fr( ~kid ) ]
+  -->
+   [ !Key( $C, $S, ~kid, ~psk ), Out( ~kid ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Reveal_PSK:
+   [ !Key( C, S, kid, psk ) ] --[ Reveal( psk ) ]-> [ Out( psk ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Reveal_Eph:
+   [ !Eph( PE, sec ) ] --[ RevEph( PE ) ]-> [ Out( sec ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Client_Request:
+   [
+   !Op( op ), !Key( $C, $S, kid, psk ), Fr( ~ec ), Fr( ~name ), Fr( ~opts )
+   ]
+  --[ ClientStart( $C, op, ~name, psk ) ]->
+   [
+   Client1( $C, $S, op, kid, psk, ~ec, ~name, ~opts ), !Eph( 'g'^~ec, ~ec ),
+   Out( <op, kid, 'g'^~ec, 
+         senc(<'p1', op, kid, 'g'^~ec, ~name, ~opts>,
+              h(<psk, op, kid, 'g'^~ec, 'k1'>))
+        >
+   )
+   ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Server_Reply_Ok:
+   [
+   !Op( op ), !Key( $C, $S, kid, psk ), Fr( ~es ),
+   In( <op, kid, E, 
+        senc(<'p1', op, kid, E, name, opts>, h(<psk, op, kid, E, 'k1'>))>
+   )
+   ]
+  --[
+  ServerRunning( $S, $C,
+                 <op, h(<psk, op, kid, E, 'g'^~es, E^~es, 'c2s'>), 
+                  h(<psk, op, kid, E, 'g'^~es, E^~es, 's2c'>), name, opts>
+  ),
+  HS( psk, E, 'g'^~es ), ReqSeen( $S, op, E, name, opts ),
+  KeysS( psk, E, 'g'^~es, h(<psk, op, kid, E, 'g'^~es, E^~es, 'c2s'>),
+         h(<psk, op, kid, E, 'g'^~es, E^~es, 's2c'>)
+  )
+  ]->
+   [
+   Server1( $S, $C, op, psk, h(<psk, op, kid, E, 'g'^~es, E^~es, 'c2s'>),
+            h(<psk, op, kid, E, 'g'^~es, E^~es, 's2c'>), name, opts, 'ok'
+   ),
+   !Eph( 'g'^~es, ~es ),
+   Out( <'OACK', 'g'^~es, 
+         senc(<'p2', E, 'g'^~es, neg(opts)>,
+              h(<psk, op, kid, E, 'g'^~es, E^~es, 'k2'>))
+        >
+   )
+   ]
+
+  /*
+  rule (modulo AC) Server_Reply_Ok:
+     [
+     !Op( op ), !Key( $C, $S, kid, psk ), Fr( ~es ),
+     In( <op, kid, E, 
+          senc(<'p1', op, kid, E, name, opts>, h(<psk, op, kid, E, 'k1'>))>
+     )
+     ]
+    --[
+    ServerRunning( $S, $C,
+                   <op, h(<psk, op, kid, E, 'g'^~es, z, 'c2s'>), 
+                    h(<psk, op, kid, E, 'g'^~es, z, 's2c'>), name, opts>
+    ),
+    HS( psk, E, 'g'^~es ), ReqSeen( $S, op, E, name, opts ),
+    KeysS( psk, E, 'g'^~es, h(<psk, op, kid, E, 'g'^~es, z, 'c2s'>),
+           h(<psk, op, kid, E, 'g'^~es, z, 's2c'>)
+    )
+    ]->
+     [
+     Server1( $S, $C, op, psk, h(<psk, op, kid, E, 'g'^~es, z, 'c2s'>),
+              h(<psk, op, kid, E, 'g'^~es, z, 's2c'>), name, opts, 'ok'
+     ),
+     !Eph( 'g'^~es, ~es ),
+     Out( <'OACK', 'g'^~es, 
+           senc(<'p2', E, 'g'^~es, neg(opts)>,
+                h(<psk, op, kid, E, 'g'^~es, z, 'k2'>))
+          >
+     )
+     ]
+    variants (modulo AC)
+    1. ~es   = ~es.16
+       E     = E.17
+       z     = E.17^~es.16
+    
+    2. ~es   = ~es.220
+       E     = x.435^x.436
+       z     = x.435^(~es.220*x.436)
+    
+    3. E     = DH_neutral
+       z     = DH_neutral
+  */
+
+rule (modulo E) Server_Reply_Bad:
+   [
+   !Op( op ), !Key( $C, $S, kid, psk ), Fr( ~es ),
+   In( <op, kid, E, 
+        senc(<'p1', op, kid, E, name, opts>, h(<psk, op, kid, E, 'k1'>))>
+   )
+   ]
+  --[
+  ServerRunning( $S, $C,
+                 <op, h(<psk, op, kid, E, 'g'^~es, E^~es, 'c2s'>), 
+                  h(<psk, op, kid, E, 'g'^~es, E^~es, 's2c'>), name, opts>
+  ),
+  HS( psk, E, 'g'^~es ), ReqSeen( $S, op, E, name, opts ),
+  KeysS( psk, E, 'g'^~es, h(<psk, op, kid, E, 'g'^~es, E^~es, 'c2s'>),
+         h(<psk, op, kid, E, 'g'^~es, E^~es, 's2c'>)
+  ),
+  Sealed( h(<psk, op, kid, E, 'g'^~es, E^~es, 's2c'>), 'ERROR', '0', $code
+  ),
+  ErrorSent( <h(<psk, op, kid, E, 'g'^~es, E^~es, 'c2s'>), 
+              h(<psk, op, kid, E, 'g'^~es, E^~es, 's2c'>)>,
+             $code
+  )
+  ]->
+   [
+   Server1( $S, $C, op, psk, h(<psk, op, kid, E, 'g'^~es, E^~es, 'c2s'>),
+            h(<psk, op, kid, E, 'g'^~es, E^~es, 's2c'>), name, opts, 'bad'
+   ),
+   !Eph( 'g'^~es, ~es ),
+   Out( err(h(<psk, op, kid, E, 'g'^~es, E^~es, 's2c'>), $code) ),
+   Out( <'OACK', 'g'^~es, 
+         senc(<'p2', E, 'g'^~es, neg(opts)>,
+              h(<psk, op, kid, E, 'g'^~es, E^~es, 'k2'>))
+        >
+   )
+   ]
+
+  /*
+  rule (modulo AC) Server_Reply_Bad:
+     [
+     !Op( op ), !Key( $C, $S, kid, psk ), Fr( ~es ),
+     In( <op, kid, E, 
+          senc(<'p1', op, kid, E, name, opts>, h(<psk, op, kid, E, 'k1'>))>
+     )
+     ]
+    --[
+    ServerRunning( $S, $C,
+                   <op, h(<psk, op, kid, E, 'g'^~es, z, 'c2s'>), 
+                    h(<psk, op, kid, E, 'g'^~es, z, 's2c'>), name, opts>
+    ),
+    HS( psk, E, 'g'^~es ), ReqSeen( $S, op, E, name, opts ),
+    KeysS( psk, E, 'g'^~es, h(<psk, op, kid, E, 'g'^~es, z, 'c2s'>),
+           h(<psk, op, kid, E, 'g'^~es, z, 's2c'>)
+    ),
+    Sealed( h(<psk, op, kid, E, 'g'^~es, z, 's2c'>), 'ERROR', '0', $code ),
+    ErrorSent( <h(<psk, op, kid, E, 'g'^~es, z, 'c2s'>), 
+                h(<psk, op, kid, E, 'g'^~es, z, 's2c'>)>,
+               $code
+    )
+    ]->
+     [
+     Server1( $S, $C, op, psk, h(<psk, op, kid, E, 'g'^~es, z, 'c2s'>),
+              h(<psk, op, kid, E, 'g'^~es, z, 's2c'>), name, opts, 'bad'
+     ),
+     !Eph( 'g'^~es, ~es ),
+     Out( <'ERROR', $code, 
+           senc(<'hdr', 'ERROR', $code, 'msg'>,
+                <h(<psk, op, kid, E, 'g'^~es, z, 's2c'>), 'ERROR', '0'>)
+          >
+     ),
+     Out( <'OACK', 'g'^~es, 
+           senc(<'p2', E, 'g'^~es, neg(opts)>,
+                h(<psk, op, kid, E, 'g'^~es, z, 'k2'>))
+          >
+     )
+     ]
+    variants (modulo AC)
+    1. ~es   = ~es.17
+       E     = E.18
+       z     = E.18^~es.17
+    
+    2. ~es   = ~es.353
+       E     = x.700^x.701
+       z     = x.700^(~es.353*x.701)
+    
+    3. E     = DH_neutral
+       z     = DH_neutral
+  */
+
+rule (modulo E) Client_Finish_Read:
+   [
+   Client1( $C, $S, 'RRQ', kid, psk, ~ec, name, opts ),
+   In( <'OACK', G, 
+        senc(<'p2', 'g'^~ec, G, neg(opts)>,
+             h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 'k2'>))
+       >
+   )
+   ]
+  --[
+  ClientCommit( $C, $S,
+                <'RRQ', h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), 
+                 h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>), name, opts>,
+                psk
+  ),
+  ClientRunning( $C, $S,
+                 <'RRQ', h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), 
+                  h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>), name, opts>
+  ),
+  Sealed( h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), 'ACK', '0',
+          'empty'
+  ),
+  ClientProof( <h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), 
+                h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>)>
+  ),
+  KeysC( psk, 'g'^~ec, G, h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>),
+         h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>)
+  )
+  ]->
+   [
+   CRead( $C, $S, psk, h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>),
+          h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>), succ('0')
+   ),
+   Out( ack(h(<psk, 'RRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), '0') )
+   ]
+
+  /*
+  rule (modulo AC) Client_Finish_Read:
+     [
+     Client1( $C, $S, 'RRQ', kid, psk, ~ec, name, opts ),
+     In( <'OACK', G, 
+          senc(<'p2', 'g'^~ec, G, neg(opts)>,
+               h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 'k2'>))
+         >
+     )
+     ]
+    --[
+    ClientCommit( $C, $S,
+                  <'RRQ', h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 'c2s'>), 
+                   h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 's2c'>), name, opts>,
+                  psk
+    ),
+    ClientRunning( $C, $S,
+                   <'RRQ', h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 'c2s'>), 
+                    h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 's2c'>), name, opts>
+    ),
+    Sealed( h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 'c2s'>), 'ACK', '0', 'empty'
+    ),
+    ClientProof( <h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 'c2s'>), 
+                  h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 's2c'>)>
+    ),
+    KeysC( psk, 'g'^~ec, G, h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 'c2s'>),
+           h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 's2c'>)
+    )
+    ]->
+     [
+     CRead( $C, $S, psk, h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 'c2s'>),
+            h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 's2c'>), succ('0')
+     ),
+     Out( <'ACK', w('0'), 
+           senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                <h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 'c2s'>), 'ACK', '0'>)
+          >
+     )
+     ]
+    variants (modulo AC)
+    1. ~ec   = ~ec.16
+       G     = G.17
+       z     = G.17^~ec.16
+    
+    2. ~ec   = ~ec.25
+       G     = z.35^inv(~ec.25)
+       z     = z.35
+    
+    3. ~ec   = ~ec.269
+       G     = x.533^x.534
+       z     = x.533^(~ec.269*x.534)
+    
+    4. ~ec   = ~ec.270
+       G     = x.535^inv((~ec.270*x.536))
+       z     = x.535^inv(x.536)
+    
+    5. ~ec   = ~ec.270
+       G     = x.535^(x.536*inv(~ec.270))
+       z     = x.535^x.536
+    
+    6. ~ec   = ~ec.271
+       G     = x.536^(x.537*inv((~ec.271*x.538)))
+       z     = x.536^(x.537*inv(x.538))
+    
+    7. G     = DH_neutral
+       z     = DH_neutral
+  */
+
+rule (modulo E) Client_Finish_Write:
+   [
+   Client1( $C, $S, 'WRQ', kid, psk, ~ec, name, opts ),
+   In( <'OACK', G, 
+        senc(<'p2', 'g'^~ec, G, neg(opts)>,
+             h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 'k2'>))
+       >
+   ),
+   Fr( ~file )
+   ]
+  --[
+  ClientCommit( $C, $S,
+                <'WRQ', h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), 
+                 h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>), name, opts>,
+                psk
+  ),
+  ClientRunning( $C, $S,
+                 <'WRQ', h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), 
+                  h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>), name, opts>
+  ),
+  Sealed( h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), 'DATA',
+          succ('0'), ~file
+  ),
+  ClientProof( <h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), 
+                h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>)>
+  ),
+  KeysC( psk, 'g'^~ec, G, h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>),
+         h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>)
+  ),
+  Uploaded( $C,
+            <h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), 
+             h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>)>,
+            succ('0'), ~file, psk, 'g'^~ec, G
+  )
+  ]->
+   [
+   CWrite( $C, $S, psk, h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>),
+           h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 's2c'>), succ('0'), 'g'^~ec, G
+   ),
+   Out( data(h(<psk, 'WRQ', kid, 'g'^~ec, G, G^~ec, 'c2s'>), succ('0'),
+             ~file)
+   )
+   ]
+
+  /*
+  rule (modulo AC) Client_Finish_Write:
+     [
+     Client1( $C, $S, 'WRQ', kid, psk, ~ec, name, opts ),
+     In( <'OACK', G, 
+          senc(<'p2', 'g'^~ec, G, neg(opts)>,
+               h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'k2'>))
+         >
+     ),
+     Fr( ~file )
+     ]
+    --[
+    ClientCommit( $C, $S,
+                  <'WRQ', h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>), 
+                   h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 's2c'>), name, opts>,
+                  psk
+    ),
+    ClientRunning( $C, $S,
+                   <'WRQ', h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>), 
+                    h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 's2c'>), name, opts>
+    ),
+    Sealed( h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>), 'DATA', succ('0'),
+            ~file
+    ),
+    ClientProof( <h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>), 
+                  h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 's2c'>)>
+    ),
+    KeysC( psk, 'g'^~ec, G, h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>),
+           h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 's2c'>)
+    ),
+    Uploaded( $C,
+              <h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>), 
+               h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 's2c'>)>,
+              succ('0'), ~file, psk, 'g'^~ec, G
+    )
+    ]->
+     [
+     CWrite( $C, $S, psk, h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>),
+             h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 's2c'>), succ('0'), 'g'^~ec, G
+     ),
+     Out( <'DATA', w(succ('0')), 
+           senc(<'hdr', 'DATA', w(succ('0')), ~file>,
+                <h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>), 'DATA', succ('0')>)
+          >
+     )
+     ]
+    variants (modulo AC)
+    1. ~ec   = ~ec.18
+       G     = G.20
+       z     = G.20^~ec.18
+    
+    2. ~ec   = ~ec.27
+       G     = z.38^inv(~ec.27)
+       z     = z.38
+    
+    3. ~ec   = ~ec.251
+       G     = x.497^x.498
+       z     = x.497^(~ec.251*x.498)
+    
+    4. ~ec   = ~ec.253
+       G     = x.501^inv((~ec.253*x.502))
+       z     = x.501^inv(x.502)
+    
+    5. ~ec   = ~ec.253
+       G     = x.501^(x.502*inv(~ec.253))
+       z     = x.501^x.502
+    
+    6. ~ec   = ~ec.254
+       G     = x.502^(x.503*inv((~ec.254*x.504)))
+       z     = x.502^(x.503*inv(x.504))
+    
+    7. G     = DH_neutral
+       z     = DH_neutral
+  */
+
+rule (modulo E) Server_Read_First:
+   [
+   Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'ok' ),
+   In( ack(kcs, '0') ), Fr( ~d )
+   ]
+  --[
+  ServerCommit( $S, $C, <'RRQ', kcs, ksc, name, opts>, psk ),
+  Sealed( ksc, 'DATA', succ('0'), ~d ),
+  SentData( $S, <kcs, ksc>, succ('0'), ~d, psk )
+  ]->
+   [
+   SRead( $S, $C, psk, kcs, ksc, succ('0') ),
+   Out( data(ksc, succ('0'), ~d) )
+   ]
+
+  /*
+  rule (modulo AC) Server_Read_First:
+     [
+     Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'ok' ),
+     In( <'ACK', w('0'), 
+          senc(<'hdr', 'ACK', w('0'), 'empty'>, <kcs, 'ACK', '0'>)>
+     ),
+     Fr( ~d )
+     ]
+    --[
+    ServerCommit( $S, $C, <'RRQ', kcs, ksc, name, opts>, psk ),
+    Sealed( ksc, 'DATA', succ('0'), ~d ),
+    SentData( $S, <kcs, ksc>, succ('0'), ~d, psk )
+    ]->
+     [
+     SRead( $S, $C, psk, kcs, ksc, succ('0') ),
+     Out( <'DATA', w(succ('0')), 
+           senc(<'hdr', 'DATA', w(succ('0')), ~d>, <ksc, 'DATA', succ('0')>)>
+     )
+     ]
+  */
+
+rule (modulo E) Server_Read_Next:
+   [ SRead( $S, $C, psk, kcs, ksc, n ), In( ack(kcs, n) ), Fr( ~d ) ]
+  --[
+  Sealed( ksc, 'DATA', succ(n), ~d ),
+  SentData( $S, <kcs, ksc>, succ(n), ~d, psk )
+  ]->
+   [ SRead( $S, $C, psk, kcs, ksc, succ(n) ), Out( data(ksc, succ(n), ~d) )
+   ]
+
+  // loop breaker: [0]
+  /*
+  rule (modulo AC) Server_Read_Next:
+     [
+     SRead( $S, $C, psk, kcs, ksc, n ),
+     In( <'ACK', w(n), senc(<'hdr', 'ACK', w(n), 'empty'>, <kcs, 'ACK', n>)>
+     ),
+     Fr( ~d )
+     ]
+    --[
+    Sealed( ksc, 'DATA', succ(n), ~d ),
+    SentData( $S, <kcs, ksc>, succ(n), ~d, psk )
+    ]->
+     [
+     SRead( $S, $C, psk, kcs, ksc, succ(n) ),
+     Out( <'DATA', w(succ(n)), 
+           senc(<'hdr', 'DATA', w(succ(n)), ~d>, <ksc, 'DATA', succ(n)>)>
+     )
+     ]
+    // loop breaker: [0]
+  */
+
+rule (modulo E) Client_Read_Data:
+   [ CRead( $C, $S, psk, kcs, ksc, n ), In( data(ksc, n, d) ) ]
+  --[
+  Sealed( kcs, 'ACK', n, 'empty' ), Downloaded( $C, <kcs, ksc>, n, d, psk )
+  ]->
+   [ CRead( $C, $S, psk, kcs, ksc, succ(n) ), Out( ack(kcs, n) ) ]
+
+  // loop breaker: [0]
+  /*
+  rule (modulo AC) Client_Read_Data:
+     [
+     CRead( $C, $S, psk, kcs, ksc, n ),
+     In( <'DATA', w(n), senc(<'hdr', 'DATA', w(n), d>, <ksc, 'DATA', n>)> )
+     ]
+    --[
+    Sealed( kcs, 'ACK', n, 'empty' ), Downloaded( $C, <kcs, ksc>, n, d, psk )
+    ]->
+     [
+     CRead( $C, $S, psk, kcs, ksc, succ(n) ),
+     Out( <'ACK', w(n), senc(<'hdr', 'ACK', w(n), 'empty'>, <kcs, 'ACK', n>)>
+     )
+     ]
+    // loop breaker: [0]
+  */
+
+rule (modulo E) Server_Write_First:
+   [
+   Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'ok' ),
+   In( data(kcs, succ('0'), f) )
+   ]
+  --[
+  ServerCommit( $S, $C, <'WRQ', kcs, ksc, name, opts>, psk ),
+  Sealed( ksc, 'ACK', succ('0'), 'empty' ),
+  Stored( $S, <kcs, ksc>, succ('0'), f, psk )
+  ]->
+   [
+   SWrite( $S, $C, psk, kcs, ksc, succ(succ('0')) ),
+   Out( ack(ksc, succ('0')) )
+   ]
+
+  /*
+  rule (modulo AC) Server_Write_First:
+     [
+     Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'ok' ),
+     In( <'DATA', w(succ('0')), 
+          senc(<'hdr', 'DATA', w(succ('0')), f>, <kcs, 'DATA', succ('0')>)>
+     )
+     ]
+    --[
+    ServerCommit( $S, $C, <'WRQ', kcs, ksc, name, opts>, psk ),
+    Sealed( ksc, 'ACK', succ('0'), 'empty' ),
+    Stored( $S, <kcs, ksc>, succ('0'), f, psk )
+    ]->
+     [
+     SWrite( $S, $C, psk, kcs, ksc, succ(succ('0')) ),
+     Out( <'ACK', w(succ('0')), 
+           senc(<'hdr', 'ACK', w(succ('0')), 'empty'>, <ksc, 'ACK', succ('0')>)>
+     )
+     ]
+  */
+
+rule (modulo E) Server_Write_Next:
+   [ SWrite( $S, $C, psk, kcs, ksc, n ), In( data(kcs, n, f) ) ]
+  --[ Sealed( ksc, 'ACK', n, 'empty' ), Stored( $S, <kcs, ksc>, n, f, psk )
+  ]->
+   [ SWrite( $S, $C, psk, kcs, ksc, succ(n) ), Out( ack(ksc, n) ) ]
+
+  // loop breaker: [0]
+  /*
+  rule (modulo AC) Server_Write_Next:
+     [
+     SWrite( $S, $C, psk, kcs, ksc, n ),
+     In( <'DATA', w(n), senc(<'hdr', 'DATA', w(n), f>, <kcs, 'DATA', n>)> )
+     ]
+    --[ Sealed( ksc, 'ACK', n, 'empty' ), Stored( $S, <kcs, ksc>, n, f, psk )
+    ]->
+     [
+     SWrite( $S, $C, psk, kcs, ksc, succ(n) ),
+     Out( <'ACK', w(n), senc(<'hdr', 'ACK', w(n), 'empty'>, <ksc, 'ACK', n>)>
+     )
+     ]
+    // loop breaker: [0]
+  */
+
+rule (modulo E) Client_Write_Next:
+   [
+   CWrite( $C, $S, psk, kcs, ksc, n, E, G ), In( ack(ksc, n) ), Fr( ~file )
+   ]
+  --[
+  Sealed( kcs, 'DATA', succ(n), ~file ),
+  Uploaded( $C, <kcs, ksc>, succ(n), ~file, psk, E, G )
+  ]->
+   [
+   CWrite( $C, $S, psk, kcs, ksc, succ(n), E, G ),
+   Out( data(kcs, succ(n), ~file) )
+   ]
+
+  // loop breaker: [0]
+  /*
+  rule (modulo AC) Client_Write_Next:
+     [
+     CWrite( $C, $S, psk, kcs, ksc, n, E, G ),
+     In( <'ACK', w(n), senc(<'hdr', 'ACK', w(n), 'empty'>, <ksc, 'ACK', n>)>
+     ),
+     Fr( ~file )
+     ]
+    --[
+    Sealed( kcs, 'DATA', succ(n), ~file ),
+    Uploaded( $C, <kcs, ksc>, succ(n), ~file, psk, E, G )
+    ]->
+     [
+     CWrite( $C, $S, psk, kcs, ksc, succ(n), E, G ),
+     Out( <'DATA', w(succ(n)), 
+           senc(<'hdr', 'DATA', w(succ(n)), ~file>, <kcs, 'DATA', succ(n)>)>
+     )
+     ]
+    // loop breaker: [0]
+  */
+
+rule (modulo E) Server_Error_Read:
+   [
+   Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'bad' ),
+   In( ack(kcs, '0') )
+   ]
+  --[
+  ServerCommit( $S, $C, <'RRQ', kcs, ksc, name, opts>, psk ),
+  ErrorLate( <kcs, ksc> )
+  ]->
+   [ ]
+
+  /*
+  rule (modulo AC) Server_Error_Read:
+     [
+     Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'bad' ),
+     In( <'ACK', w('0'), 
+          senc(<'hdr', 'ACK', w('0'), 'empty'>, <kcs, 'ACK', '0'>)>
+     )
+     ]
+    --[
+    ServerCommit( $S, $C, <'RRQ', kcs, ksc, name, opts>, psk ),
+    ErrorLate( <kcs, ksc> )
+    ]->
+     [ ]
+  */
+
+rule (modulo E) Server_Error_Write:
+   [
+   Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'bad' ),
+   In( data(kcs, succ('0'), f) )
+   ]
+  --[
+  ServerCommit( $S, $C, <'WRQ', kcs, ksc, name, opts>, psk ),
+  ErrorLate( <kcs, ksc> )
+  ]->
+   [ ]
+
+  /*
+  rule (modulo AC) Server_Error_Write:
+     [
+     Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'bad' ),
+     In( <'DATA', w(succ('0')), 
+          senc(<'hdr', 'DATA', w(succ('0')), f>, <kcs, 'DATA', succ('0')>)>
+     )
+     ]
+    --[
+    ServerCommit( $S, $C, <'WRQ', kcs, ksc, name, opts>, psk ),
+    ErrorLate( <kcs, ksc> )
+    ]->
+     [ ]
+  */
+
+rule (modulo E) Client_Error_Read:
+   [ CRead( $C, $S, psk, kcs, ksc, n ), In( err(ksc, cd) ) ]
+  --[ ClientGotError( $C, <kcs, ksc>, cd, psk ) ]->
+   [ ]
+
+  /*
+  rule (modulo AC) Client_Error_Read:
+     [
+     CRead( $C, $S, psk, kcs, ksc, n ),
+     In( <'ERROR', cd, senc(<'hdr', 'ERROR', cd, 'msg'>, <ksc, 'ERROR', '0'>)>
+     )
+     ]
+    --[ ClientGotError( $C, <kcs, ksc>, cd, psk ) ]->
+     [ ]
+  */
+
+rule (modulo E) Client_Error_Write:
+   [ CWrite( $C, $S, psk, kcs, ksc, n, E, G ), In( err(ksc, cd) ) ]
+  --[ ClientGotError( $C, <kcs, ksc>, cd, psk ) ]->
+   [ ]
+
+  /*
+  rule (modulo AC) Client_Error_Write:
+     [
+     CWrite( $C, $S, psk, kcs, ksc, n, E, G ),
+     In( <'ERROR', cd, senc(<'hdr', 'ERROR', cd, 'msg'>, <ksc, 'ERROR', '0'>)>
+     )
+     ]
+    --[ ClientGotError( $C, <kcs, ksc>, cd, psk ) ]->
+     [ ]
+  */
+
+lemma executable_read:
+  exists-trace
+  "∃ C sid d k #i.
+    (Downloaded( C, sid, succ(succ(succ('0'))), d, k ) @ #i) ∧
+    (¬(∃ x #r. Reveal( x ) @ #r))"
+/*
+guarded formula characterizing all satisfying traces:
+"∃ C sid d k #i.
+  (Downloaded( C, sid, succ(succ(succ('0'))), d, k ) @ #i)
+ ∧
+  ∀ x #r. (Reveal( x ) @ #r) ⇒ ⊥"
+*/
+simplify
+solve( CRead( $C, $S, k, kcs, ksc, succ(succ(succ('0'))) ) ▶₀ #i )
+  case Client_Read_Data
+  solve( CRead( $C, $S, k, kcs, ksc, succ(succ('0')) ) ▶₀ #vr )
+    case Client_Read_Data
+    solve( CRead( $C, $S, k, kcs, ksc, succ('0') ) ▶₀ #vr.1 )
+      case Client_Finish_Read
+      solve( !KU( senc(<'hdr', 'DATA', w(succ(succ(succ('0')))), d>,
+                       <h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 's2c'>), 'DATA', 
+                        succ(succ(succ('0')))>)
+             ) @ #vk.6 )
+        case Server_Read_Next
+        solve( !KU( senc(<'hdr', 'DATA', w(succ(succ('0'))), d.1>,
+                         <h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 's2c'>), 'DATA', succ(succ('0'))>)
+               ) @ #vk.10 )
+          case Server_Read_Next
+          solve( !KU( senc(<'hdr', 'DATA', w(succ('0')), d.2>,
+                           <h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 's2c'>), 'DATA', succ('0')>)
+                 ) @ #vk.15 )
+            case Server_Read_First
+            solve( !KU( senc(<'p2', 'g'^~ec, 'g'^~es, neg(~opts)>,
+                             h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'k2'>))
+                   ) @ #vk.21 )
+              case Server_Reply_Ok
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^~ec, name.1, ~opts>,
+                               h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'k1'>))
+                     ) @ #vk.35 )
+                case Client_Request
+                solve( SRead( $S.1, $C.1, psk.1, kcs,
+                              h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>),
+                              succ(succ('0'))
+                       ) ▶₀ #vr.6 )
+                  case Server_Read_Next
+                  solve( SRead( $S.2, $C.2, psk.2, kcs.1,
+                                h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), succ('0')
+                         ) ▶₀ #vr.9 )
+                    case Server_Read_First
+                    solve( SRead( $S.1, $C.1, psk.1, kcs,
+                                  h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), succ('0')
+                           ) ▶₀ #vr.21 )
+                      case Server_Read_First
+                      solve( !KU( ~kid ) @ #vk.34 )
+                        case Client_Request_case_1
+                        solve( !KU( w(succ(succ(succ('0')))) ) @ #vk.18 )
+                          case c_w
+                          solve( !KU( succ(succ(succ('0'))) ) @ #vk.36 )
+                            case c_succ
+                            solve( !KU( succ(succ('0')) ) @ #vk.37 )
+                              case c_succ
+                              solve( !KU( succ('0') ) @ #vk.38 )
+                                case c_succ
+                                solve( !KU( w(succ(succ('0'))) ) @ #vk.22 )
+                                  case c_w
+                                  solve( !KU( w(succ('0')) ) @ #vk.25 )
+                                    case c_w
+                                    solve( !KU( senc(<'hdr', 'ACK', w(succ(succ('0'))), 'empty'>,
+                                                     <
+                                                      h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 
+                                                         'c2s'>), 
+                                                      'ACK', succ(succ('0'))>)
+                                           ) @ #vk.32 )
+                                      case Client_Read_Data
+                                      solve( CRead( $C.1, $S.1, psk.1,
+                                                    h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 
+                                                       'c2s'>),
+                                                    ksc, succ(succ('0'))
+                                             ) ▶₀ #vr.24 )
+                                        case Client_Read_Data
+                                        solve( CRead( $C.1, $S.1, psk.1,
+                                                      h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 
+                                                         'c2s'>),
+                                                      ksc, succ('0')
+                                               ) ▶₀ #vr.27 )
+                                          case Client_Finish_Read
+                                          solve( !KU( senc(<'hdr', 'ACK', w(succ('0')), 'empty'>,
+                                                           <
+                                                            h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 
+                                                               'g'^(~ec*~es), 'c2s'>), 
+                                                            'ACK', succ('0')>)
+                                                 ) @ #vk.33 )
+                                            case Client_Read_Data
+                                            solve( CRead( $C.1, $S.1, psk.1,
+                                                          h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 
+                                                             'g'^(~ec*~es), 'c2s'>),
+                                                          ksc, succ('0')
+                                                   ) ▶₀ #vr.26 )
+                                              case Client_Finish_Read
+                                              solve( !KU( w('0') ) @ #vk.35 )
+                                                case c_w
+                                                solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                                                                 <
+                                                                  h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 
+                                                                     'g'^(~ec*~es), 'c2s'>), 
+                                                                  'ACK', '0'>)
+                                                       ) @ #vk.36 )
+                                                  case Client_Finish_Read
+                                                  solve( !KU( 'g'^~ec ) @ #vk.38 )
+                                                    case Client_Request
+                                                    solve( !KU( 'g'^~es ) @ #vk.36 )
+                                                      case Server_Reply_Ok
+                                                      SOLVED // trace found
+                                                    qed
+                                                  qed
+                                                qed
+                                              qed
+                                            qed
+                                          qed
+                                        qed
+                                      qed
+                                    qed
+                                  qed
+                                qed
+                              qed
+                            qed
+                          qed
+                        qed
+                      qed
+                    qed
+                  qed
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma executable_write:
+  exists-trace
+  "∃ S sid f k #i.
+    (Stored( S, sid, succ(succ(succ('0'))), f, k ) @ #i) ∧
+    (¬(∃ x #r. Reveal( x ) @ #r))"
+/*
+guarded formula characterizing all satisfying traces:
+"∃ S sid f k #i.
+  (Stored( S, sid, succ(succ(succ('0'))), f, k ) @ #i)
+ ∧
+  ∀ x #r. (Reveal( x ) @ #r) ⇒ ⊥"
+*/
+simplify
+solve( Stored( S, sid, succ(succ(succ('0'))), f, k ) @ #i )
+  case Server_Write_Next
+  solve( SWrite( $S, $C, k, kcs, ksc, succ(succ(succ('0'))) ) ▶₀ #i )
+    case Server_Write_Next
+    solve( SWrite( $S, $C, k, kcs, ksc, succ(succ('0')) ) ▶₀ #vr )
+      case Server_Write_First
+      solve( splitEqs(1) )
+        case split_case_2
+        solve( !KU( senc(<'hdr', 'DATA', w(succ(succ(succ('0')))), f>,
+                         <h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>), 'DATA', 
+                          succ(succ(succ('0')))>)
+               ) @ #vk.6 )
+          case Client_Write_Next
+          solve( !KU( senc(<'hdr', 'DATA', w(succ(succ('0'))), f>,
+                           <h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>), 'DATA', 
+                            succ(succ('0'))>)
+                 ) @ #vk.10 )
+            case Client_Write_Next
+            solve( !KU( senc(<'hdr', 'DATA', w(succ('0')), f>,
+                             <h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>), 'DATA', 
+                              succ('0')>)
+                   ) @ #vk.15 )
+              case Client_Finish_Write
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, 'g'^~ec, name, opts>,
+                               h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'k1'>))
+                     ) @ #vk.23 )
+                case Client_Request
+                solve( CWrite( $C.1, $S.1, psk.1,
+                               h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), ksc,
+                               succ(succ('0')), E, G
+                       ) ▶₀ #vr.5 )
+                  case Client_Write_Next
+                  solve( CWrite( $C.2, $S.2, psk.2,
+                                 h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), ksc.1,
+                                 succ('0'), E.1, G.1
+                         ) ▶₀ #vr.8 )
+                    case Client_Finish_Write
+                    solve( CWrite( $C.1, $S.1, psk.1,
+                                   h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), ksc,
+                                   succ('0'), E, G
+                           ) ▶₀ #vr.18 )
+                      case Client_Finish_Write
+                      solve( !KU( ~kid ) @ #vk.22 )
+                        case Client_Request_case_1
+                        solve( !KU( w(succ(succ(succ('0')))) ) @ #vk.15 )
+                          case c_w
+                          solve( !KU( succ(succ(succ('0'))) ) @ #vk.32 )
+                            case c_succ
+                            solve( !KU( succ(succ('0')) ) @ #vk.33 )
+                              case c_succ
+                              solve( !KU( succ('0') ) @ #vk.34 )
+                                case c_succ
+                                solve( !KU( w(succ(succ('0'))) ) @ #vk.19 )
+                                  case c_w
+                                  solve( !KU( w(succ('0')) ) @ #vk.22 )
+                                    case c_w
+                                    solve( !KU( 'g'^~ec ) @ #vk.26 )
+                                      case Client_Request
+                                      solve( !KU( senc(<'hdr', 'ACK', w(succ(succ('0'))), 'empty'>,
+                                                       <
+                                                        h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 
+                                                           'g'^(~ec*~es), 's2c'>), 
+                                                        'ACK', succ(succ('0'))>)
+                                             ) @ #vk.28 )
+                                        case Server_Write_Next
+                                        solve( SWrite( $S.1, $C.1, psk.1, kcs,
+                                                       h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 
+                                                          's2c'>),
+                                                       succ(succ('0'))
+                                               ) ▶₀ #vr.22 )
+                                          case Server_Write_First
+                                          solve( !KU( senc(<'hdr', 'ACK', w(succ('0')), 'empty'>,
+                                                           <
+                                                            h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 
+                                                               'g'^(~ec*~es), 's2c'>), 
+                                                            'ACK', succ('0')>)
+                                                 ) @ #vk.29 )
+                                            case Server_Write_First
+                                            solve( !KU( 'g'^~es ) @ #vk.33 )
+                                              case Server_Reply_Ok
+                                              solve( !KU( senc(<'p2', 'g'^~ec, 'g'^~es, neg(~opts)>,
+                                                               h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 
+                                                                  'g'^(~ec*~es), 'k2'>))
+                                                     ) @ #vk.34 )
+                                                case Server_Reply_Ok
+                                                SOLVED // trace found
+                                              qed
+                                            qed
+                                          qed
+                                        qed
+                                      qed
+                                    qed
+                                  qed
+                                qed
+                              qed
+                            qed
+                          qed
+                        qed
+                      qed
+                    qed
+                  qed
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma executable_error:
+  exists-trace
+  "∃ C sid cd k #i.
+    (ClientGotError( C, sid, cd, k ) @ #i) ∧ (¬(∃ x #r. Reveal( x ) @ #r))"
+/*
+guarded formula characterizing all satisfying traces:
+"∃ C sid cd k #i.
+  (ClientGotError( C, sid, cd, k ) @ #i) ∧ ∀ x #r. (Reveal( x ) @ #r) ⇒ ⊥"
+*/
+simplify
+solve( ClientGotError( C, sid, cd, k ) @ #i )
+  case Client_Error_Read
+  solve( CRead( $C, $S, k, kcs, ksc, n ) ▶₀ #i )
+    case Client_Finish_Read
+    solve( !KU( senc(<'hdr', 'ERROR', cd, 'msg'>,
+                     <h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 's2c'>), 'ERROR', '0'>)
+           ) @ #vk.4 )
+      case Server_Reply_Bad
+      solve( !KU( senc(<'p2', 'g'^~ec, 'g'^~es, neg(~opts)>,
+                       h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'k2'>))
+             ) @ #vk.9 )
+        case Server_Reply_Bad
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^~ec, name.1, ~opts>,
+                         h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'k1'>))
+               ) @ #vk.16 )
+          case Client_Request
+          solve( !KU( ~kid ) @ #vk.14 )
+            case Client_Request_case_1
+            solve( !KU( 'g'^~ec ) @ #vk.16 )
+              case Client_Request
+              solve( !KU( 'g'^~es ) @ #vk.15 )
+                case Server_Reply_Bad
+                SOLVED // trace found
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma keys_s2c_secret_server [reuse]:
+  all-traces
+  "∀ psk E G kcs ksc #i #k.
+    ((KeysS( psk, E, G, kcs, ksc ) @ #i) ∧ (K( ksc ) @ #k)) ⇒
+    ((∃ #r. (Reveal( psk ) @ #r) ∧ (#r < #i)) ∨
+     ((∃ #r. Reveal( psk ) @ #r) ∧
+      ((∃ #e. RevEph( E ) @ #e) ∨ (∃ #e. RevEph( G ) @ #e))))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ psk E G kcs ksc #i #k.
+  (KeysS( psk, E, G, kcs, ksc ) @ #i) ∧ (K( ksc ) @ #k)
+ ∧
+  (∀ #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i)) ∧
+  (((∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥) ∨
+    ((∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥))))"
+*/
+simplify
+solve( (∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥)  ∥
+       ((∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥)) )
+  case case_1
+  solve( KeysS( psk, E, G, kcs, ksc ) @ #i )
+    case Server_Reply_Bad
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 's2c'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 's2c'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 's2c'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 's2c'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 's2c'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 's2c'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case Server_Reply_Ok
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 's2c'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 's2c'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 's2c'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 's2c'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 's2c'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 's2c'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+next
+  case case_2
+  solve( KeysS( psk, E, G, kcs, ksc ) @ #i )
+    case Server_Reply_Bad
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 's2c'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, E, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, E, 'k1'>))
+                     ) @ #vk.12 )
+                case Client_Request
+                by contradiction /* non-normal terms */
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'k1'>) ) @ #vk.22 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 's2c'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( x^(~es*x.1) ) @ #vk.16 )
+                case Client_Request_case_1
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_2
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_3
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_4
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_1
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_2
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_3
+                solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^x, name, opts>,
+                                 h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>))
+                       ) @ #vk.13 )
+                  case Client_Request
+                  solve( !KU( ~ec ) @ #vk.18 )
+                    case Reveal_Eph
+                    by contradiction /* from formulas */
+                  qed
+                next
+                  case c_senc
+                  solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>) ) @ #vk.23 )
+                    case c_h
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case Server_Reply_Bad_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_5
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_1
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_2
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_3
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_4
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case c_exp
+                solve( !KU( ~es ) @ #vk.20 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 's2c'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, DH_neutral, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>))
+                     ) @ #vk.14 )
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 's2c'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, E, name, opts>,
+                               h(<~psk, 'WRQ', ~kid, E, 'k1'>))
+                     ) @ #vk.12 )
+                case Client_Request
+                by contradiction /* non-normal terms */
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'k1'>) ) @ #vk.22 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 's2c'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( x^(~es*x.1) ) @ #vk.16 )
+                case Client_Request_case_1
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_2
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_3
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_4
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_1
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_2
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_3
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_5
+                solve( !KU( senc(<'p1', 'WRQ', ~kid, 'g'^x, name, opts>,
+                                 h(<~psk, 'WRQ', ~kid, 'g'^x, 'k1'>))
+                       ) @ #vk.13 )
+                  case Client_Request
+                  solve( !KU( ~ec ) @ #vk.18 )
+                    case Reveal_Eph
+                    by contradiction /* from formulas */
+                  qed
+                next
+                  case c_senc
+                  solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^x, 'k1'>) ) @ #vk.23 )
+                    case c_h
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case Server_Reply_Ok_case_1
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_2
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_3
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case c_exp
+                solve( !KU( ~es ) @ #vk.20 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 's2c'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, DH_neutral, name, opts>,
+                               h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>))
+                     ) @ #vk.14 )
+                case c_senc
+                solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case Server_Reply_Ok
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 's2c'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, E, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, E, 'k1'>))
+                     ) @ #vk.12 )
+                case Client_Request
+                by contradiction /* non-normal terms */
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'k1'>) ) @ #vk.22 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 's2c'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( x^(~es*x.1) ) @ #vk.16 )
+                case Client_Request_case_1
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_2
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_3
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_4
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_1
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_2
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_3
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_4
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_1
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_2
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_3
+                solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^x, name, opts>,
+                                 h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>))
+                       ) @ #vk.13 )
+                  case Client_Request
+                  solve( !KU( ~ec ) @ #vk.18 )
+                    case Reveal_Eph
+                    by contradiction /* from formulas */
+                  qed
+                next
+                  case c_senc
+                  solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>) ) @ #vk.23 )
+                    case c_h
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case Server_Reply_Ok_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_5
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case c_exp
+                solve( !KU( ~es ) @ #vk.20 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 's2c'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, DH_neutral, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>))
+                     ) @ #vk.14 )
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 's2c'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, E, name, opts>,
+                               h(<~psk, 'WRQ', ~kid, E, 'k1'>))
+                     ) @ #vk.12 )
+                case Client_Request
+                by contradiction /* non-normal terms */
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'k1'>) ) @ #vk.22 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 's2c'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( x^(~es*x.1) ) @ #vk.16 )
+                case Client_Request_case_1
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_2
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_3
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_4
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_1
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_2
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_3
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_1
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_2
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_3
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_5
+                solve( !KU( senc(<'p1', 'WRQ', ~kid, 'g'^x, name, opts>,
+                                 h(<~psk, 'WRQ', ~kid, 'g'^x, 'k1'>))
+                       ) @ #vk.13 )
+                  case Client_Request
+                  solve( !KU( ~ec ) @ #vk.18 )
+                    case Reveal_Eph
+                    by contradiction /* from formulas */
+                  qed
+                next
+                  case c_senc
+                  solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^x, 'k1'>) ) @ #vk.23 )
+                    case c_h
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case c_exp
+                solve( !KU( ~es ) @ #vk.20 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 's2c'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, DH_neutral, name, opts>,
+                               h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>))
+                     ) @ #vk.14 )
+                case c_senc
+                solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma keys_c2s_secret_server [reuse]:
+  all-traces
+  "∀ psk E G kcs ksc #i #k.
+    ((KeysS( psk, E, G, kcs, ksc ) @ #i) ∧ (K( kcs ) @ #k)) ⇒
+    ((∃ #r. (Reveal( psk ) @ #r) ∧ (#r < #i)) ∨
+     ((∃ #r. Reveal( psk ) @ #r) ∧
+      ((∃ #e. RevEph( E ) @ #e) ∨ (∃ #e. RevEph( G ) @ #e))))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ psk E G kcs ksc #i #k.
+  (KeysS( psk, E, G, kcs, ksc ) @ #i) ∧ (K( kcs ) @ #k)
+ ∧
+  (∀ #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i)) ∧
+  (((∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥) ∨
+    ((∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥))))"
+*/
+simplify
+solve( (∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥)  ∥
+       ((∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥)) )
+  case case_1
+  solve( KeysS( psk, E, G, kcs, ksc ) @ #i )
+    case Server_Reply_Bad
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case Server_Reply_Ok
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+next
+  case case_2
+  solve( KeysS( psk, E, G, kcs, ksc ) @ #i )
+    case Server_Reply_Bad
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, E, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, E, 'k1'>))
+                     ) @ #vk.12 )
+                case Client_Request
+                by contradiction /* non-normal terms */
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'k1'>) ) @ #vk.22 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( x^(~es*x.1) ) @ #vk.16 )
+                case Client_Request_case_1
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_2
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_3
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_4
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_1
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_2
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_3
+                solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^x, name, opts>,
+                                 h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>))
+                       ) @ #vk.13 )
+                  case Client_Request
+                  solve( !KU( ~ec ) @ #vk.18 )
+                    case Reveal_Eph
+                    by contradiction /* from formulas */
+                  qed
+                next
+                  case c_senc
+                  solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>) ) @ #vk.23 )
+                    case c_h
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case Server_Reply_Bad_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_5
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_1
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_2
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_3
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_4
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case c_exp
+                solve( !KU( ~es ) @ #vk.20 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, DH_neutral, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>))
+                     ) @ #vk.14 )
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, E, name, opts>,
+                               h(<~psk, 'WRQ', ~kid, E, 'k1'>))
+                     ) @ #vk.12 )
+                case Client_Request
+                by contradiction /* non-normal terms */
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'k1'>) ) @ #vk.22 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( x^(~es*x.1) ) @ #vk.16 )
+                case Client_Request_case_1
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_2
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_3
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_4
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_1
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_2
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_3
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_5
+                solve( !KU( senc(<'p1', 'WRQ', ~kid, 'g'^x, name, opts>,
+                                 h(<~psk, 'WRQ', ~kid, 'g'^x, 'k1'>))
+                       ) @ #vk.13 )
+                  case Client_Request
+                  solve( !KU( ~ec ) @ #vk.18 )
+                    case Reveal_Eph
+                    by contradiction /* from formulas */
+                  qed
+                next
+                  case c_senc
+                  solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^x, 'k1'>) ) @ #vk.23 )
+                    case c_h
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case Server_Reply_Ok_case_1
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_2
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_3
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case c_exp
+                solve( !KU( ~es ) @ #vk.20 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, DH_neutral, name, opts>,
+                               h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>))
+                     ) @ #vk.14 )
+                case c_senc
+                solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case Server_Reply_Ok
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, E, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, E, 'k1'>))
+                     ) @ #vk.12 )
+                case Client_Request
+                by contradiction /* non-normal terms */
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'k1'>) ) @ #vk.22 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( x^(~es*x.1) ) @ #vk.16 )
+                case Client_Request_case_1
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_2
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_3
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_4
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_1
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_2
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_3
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_4
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_1
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_2
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_3
+                solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^x, name, opts>,
+                                 h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>))
+                       ) @ #vk.13 )
+                  case Client_Request
+                  solve( !KU( ~ec ) @ #vk.18 )
+                    case Reveal_Eph
+                    by contradiction /* from formulas */
+                  qed
+                next
+                  case c_senc
+                  solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>) ) @ #vk.23 )
+                    case c_h
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case Server_Reply_Ok_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_5
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case c_exp
+                solve( !KU( ~es ) @ #vk.20 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, DH_neutral, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>))
+                     ) @ #vk.14 )
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( splitEqs(0) )
+          case split_case_1
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, E, name, opts>,
+                               h(<~psk, 'WRQ', ~kid, E, 'k1'>))
+                     ) @ #vk.12 )
+                case Client_Request
+                by contradiction /* non-normal terms */
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'k1'>) ) @ #vk.22 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_2
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.12 )
+              case Reveal_PSK
+              solve( !KU( x^(~es*x.1) ) @ #vk.16 )
+                case Client_Request_case_1
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_2
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_3
+                solve( !KU( ~es ) @ #vk.18 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Request_case_4
+                solve( !KU( ~es ) @ #vk.19 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_1
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_2
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_3
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Bad_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_1
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_2
+                solve( !KU( ~es ) @ #vk.26 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_3
+                solve( !KU( ~es ) @ #vk.24 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_4
+                solve( !KU( ~es ) @ #vk.25 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Server_Reply_Ok_case_5
+                solve( !KU( senc(<'p1', 'WRQ', ~kid, 'g'^x, name, opts>,
+                                 h(<~psk, 'WRQ', ~kid, 'g'^x, 'k1'>))
+                       ) @ #vk.13 )
+                  case Client_Request
+                  solve( !KU( ~ec ) @ #vk.18 )
+                    case Reveal_Eph
+                    by contradiction /* from formulas */
+                  qed
+                next
+                  case c_senc
+                  solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^x, 'k1'>) ) @ #vk.23 )
+                    case c_h
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case c_exp
+                solve( !KU( ~es ) @ #vk.20 )
+                  case Reveal_Eph
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case split_case_3
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                        >)
+                 ) @ #vk )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.13 )
+              case Reveal_PSK
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, DH_neutral, name, opts>,
+                               h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>))
+                     ) @ #vk.14 )
+                case c_senc
+                solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma keys_s2c_secret_client [reuse]:
+  all-traces
+  "∀ psk E G kcs ksc #i #k.
+    ((KeysC( psk, E, G, kcs, ksc ) @ #i) ∧ (K( ksc ) @ #k)) ⇒
+    ((∃ #r. (Reveal( psk ) @ #r) ∧ (#r < #i)) ∨
+     ((∃ #r. Reveal( psk ) @ #r) ∧
+      ((∃ #e. RevEph( E ) @ #e) ∨ (∃ #e. RevEph( G ) @ #e))))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ psk E G kcs ksc #i #k.
+  (KeysC( psk, E, G, kcs, ksc ) @ #i) ∧ (K( ksc ) @ #k)
+ ∧
+  (∀ #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i)) ∧
+  (((∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥) ∨
+    ((∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥))))"
+*/
+simplify
+solve( (∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥)  ∥
+       ((∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥)) )
+  case case_1
+  solve( KeysC( psk, E, G, kcs, ksc ) @ #i )
+    case Client_Finish_Read
+    solve( Client1( $C, $S, 'RRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 's2c'>) ) @ #vk )
+        case c_h
+        solve( !KU( ~psk ) @ #vk.8 )
+          case Reveal_PSK
+          by contradiction /* from formulas */
+        qed
+      qed
+    qed
+  next
+    case Client_Finish_Write
+    solve( Client1( $C, $S, 'WRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 's2c'>) ) @ #vk )
+        case c_h
+        solve( !KU( ~psk ) @ #vk.8 )
+          case Reveal_PSK
+          by contradiction /* from formulas */
+        qed
+      qed
+    qed
+  qed
+next
+  case case_2
+  solve( KeysC( psk, E, G, kcs, ksc ) @ #i )
+    case Client_Finish_Read
+    solve( Client1( $C, $S, 'RRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 's2c'>) ) @ #vk )
+        case c_h
+        solve( !KU( ~psk ) @ #vk.8 )
+          case Reveal_PSK
+          solve( !KU( senc(<'p2', 'g'^~ec, G, neg(~opts)>,
+                           h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 'k2'>))
+                 ) @ #vk.8 )
+            case Server_Reply_Bad
+            solve( (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.4)  ∥
+                   ((∃ #r. (Reveal( ~psk ) @ #r)) ∧
+                    (((∃ #e. (RevEph( 'g'^~ec ) @ #e)) ∨
+                      (∃ #e. (RevEph( 'g'^~es ) @ #e))))) )
+              case case_1
+              by contradiction /* from formulas */
+            next
+              case case_2
+              solve( (∃ #e. (RevEph( 'g'^~ec ) @ #e))  ∥
+                     (∃ #e. (RevEph( 'g'^~es ) @ #e)) )
+                case case_1
+                by contradiction /* from formulas */
+              next
+                case case_2
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case Server_Reply_Ok
+            solve( (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.4)  ∥
+                   ((∃ #r. (Reveal( ~psk ) @ #r)) ∧
+                    (((∃ #e. (RevEph( 'g'^~ec ) @ #e)) ∨
+                      (∃ #e. (RevEph( 'g'^~es ) @ #e))))) )
+              case case_1
+              by contradiction /* from formulas */
+            next
+              case case_2
+              solve( (∃ #e. (RevEph( 'g'^~ec ) @ #e))  ∥
+                     (∃ #e. (RevEph( 'g'^~es ) @ #e)) )
+                case case_1
+                by contradiction /* from formulas */
+              next
+                case case_2
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case c_senc
+            solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 'k2'>) ) @ #vk.21 )
+              case c_h
+              by contradiction /* cyclic */
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case Client_Finish_Write
+    solve( Client1( $C, $S, 'WRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 's2c'>) ) @ #vk )
+        case c_h
+        solve( !KU( ~psk ) @ #vk.8 )
+          case Reveal_PSK
+          solve( !KU( senc(<'p2', 'g'^~ec, G, neg(~opts)>,
+                           h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'k2'>))
+                 ) @ #vk.8 )
+            case Server_Reply_Bad
+            solve( (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.4)  ∥
+                   ((∃ #r. (Reveal( ~psk ) @ #r)) ∧
+                    (((∃ #e. (RevEph( 'g'^~ec ) @ #e)) ∨
+                      (∃ #e. (RevEph( 'g'^~es ) @ #e))))) )
+              case case_1
+              by contradiction /* from formulas */
+            next
+              case case_2
+              solve( (∃ #e. (RevEph( 'g'^~ec ) @ #e))  ∥
+                     (∃ #e. (RevEph( 'g'^~es ) @ #e)) )
+                case case_1
+                by contradiction /* from formulas */
+              next
+                case case_2
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case Server_Reply_Ok
+            solve( (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.4)  ∥
+                   ((∃ #r. (Reveal( ~psk ) @ #r)) ∧
+                    (((∃ #e. (RevEph( 'g'^~ec ) @ #e)) ∨
+                      (∃ #e. (RevEph( 'g'^~es ) @ #e))))) )
+              case case_1
+              by contradiction /* from formulas */
+            next
+              case case_2
+              solve( (∃ #e. (RevEph( 'g'^~ec ) @ #e))  ∥
+                     (∃ #e. (RevEph( 'g'^~es ) @ #e)) )
+                case case_1
+                by contradiction /* from formulas */
+              next
+                case case_2
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case c_senc
+            solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'k2'>) ) @ #vk.21 )
+              case c_h
+              by contradiction /* cyclic */
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma keys_c2s_secret_client [reuse]:
+  all-traces
+  "∀ psk E G kcs ksc #i #k.
+    ((KeysC( psk, E, G, kcs, ksc ) @ #i) ∧ (K( kcs ) @ #k)) ⇒
+    ((∃ #r. (Reveal( psk ) @ #r) ∧ (#r < #i)) ∨
+     ((∃ #r. Reveal( psk ) @ #r) ∧
+      ((∃ #e. RevEph( E ) @ #e) ∨ (∃ #e. RevEph( G ) @ #e))))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ psk E G kcs ksc #i #k.
+  (KeysC( psk, E, G, kcs, ksc ) @ #i) ∧ (K( kcs ) @ #k)
+ ∧
+  (∀ #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i)) ∧
+  (((∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥) ∨
+    ((∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥))))"
+*/
+simplify
+solve( (∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥)  ∥
+       ((∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥)) )
+  case case_1
+  solve( KeysC( psk, E, G, kcs, ksc ) @ #i )
+    case Client_Finish_Read
+    solve( Client1( $C, $S, 'RRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 'c2s'>) ) @ #vk )
+        case c_h
+        solve( !KU( ~psk ) @ #vk.8 )
+          case Reveal_PSK
+          by contradiction /* from formulas */
+        qed
+      qed
+    qed
+  next
+    case Client_Finish_Write
+    solve( Client1( $C, $S, 'WRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'c2s'>) ) @ #vk )
+        case c_h
+        solve( !KU( ~psk ) @ #vk.8 )
+          case Reveal_PSK
+          by contradiction /* from formulas */
+        qed
+      qed
+    qed
+  qed
+next
+  case case_2
+  solve( KeysC( psk, E, G, kcs, ksc ) @ #i )
+    case Client_Finish_Read
+    solve( Client1( $C, $S, 'RRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 'c2s'>) ) @ #vk )
+        case c_h
+        solve( !KU( ~psk ) @ #vk.8 )
+          case Reveal_PSK
+          solve( !KU( senc(<'p2', 'g'^~ec, G, neg(~opts)>,
+                           h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 'k2'>))
+                 ) @ #vk.8 )
+            case Server_Reply_Bad
+            solve( (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.4)  ∥
+                   ((∃ #r. (Reveal( ~psk ) @ #r)) ∧
+                    (((∃ #e. (RevEph( 'g'^~ec ) @ #e)) ∨
+                      (∃ #e. (RevEph( 'g'^~es ) @ #e))))) )
+              case case_1
+              by contradiction /* from formulas */
+            next
+              case case_2
+              solve( (∃ #e. (RevEph( 'g'^~ec ) @ #e))  ∥
+                     (∃ #e. (RevEph( 'g'^~es ) @ #e)) )
+                case case_1
+                by contradiction /* from formulas */
+              next
+                case case_2
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case Server_Reply_Ok
+            solve( (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.4)  ∥
+                   ((∃ #r. (Reveal( ~psk ) @ #r)) ∧
+                    (((∃ #e. (RevEph( 'g'^~ec ) @ #e)) ∨
+                      (∃ #e. (RevEph( 'g'^~es ) @ #e))))) )
+              case case_1
+              by contradiction /* from formulas */
+            next
+              case case_2
+              solve( (∃ #e. (RevEph( 'g'^~ec ) @ #e))  ∥
+                     (∃ #e. (RevEph( 'g'^~es ) @ #e)) )
+                case case_1
+                by contradiction /* from formulas */
+              next
+                case case_2
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case c_senc
+            solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 'k2'>) ) @ #vk.21 )
+              case c_h
+              by contradiction /* cyclic */
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case Client_Finish_Write
+    solve( Client1( $C, $S, 'WRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'c2s'>) ) @ #vk )
+        case c_h
+        solve( !KU( ~psk ) @ #vk.8 )
+          case Reveal_PSK
+          solve( !KU( senc(<'p2', 'g'^~ec, G, neg(~opts)>,
+                           h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'k2'>))
+                 ) @ #vk.8 )
+            case Server_Reply_Bad
+            solve( (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.4)  ∥
+                   ((∃ #r. (Reveal( ~psk ) @ #r)) ∧
+                    (((∃ #e. (RevEph( 'g'^~ec ) @ #e)) ∨
+                      (∃ #e. (RevEph( 'g'^~es ) @ #e))))) )
+              case case_1
+              by contradiction /* from formulas */
+            next
+              case case_2
+              solve( (∃ #e. (RevEph( 'g'^~ec ) @ #e))  ∥
+                     (∃ #e. (RevEph( 'g'^~es ) @ #e)) )
+                case case_1
+                by contradiction /* from formulas */
+              next
+                case case_2
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case Server_Reply_Ok
+            solve( (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.4)  ∥
+                   ((∃ #r. (Reveal( ~psk ) @ #r)) ∧
+                    (((∃ #e. (RevEph( 'g'^~ec ) @ #e)) ∨
+                      (∃ #e. (RevEph( 'g'^~es ) @ #e))))) )
+              case case_1
+              by contradiction /* from formulas */
+            next
+              case case_2
+              solve( (∃ #e. (RevEph( 'g'^~ec ) @ #e))  ∥
+                     (∃ #e. (RevEph( 'g'^~es ) @ #e)) )
+                case case_1
+                by contradiction /* from formulas */
+              next
+                case case_2
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case c_senc
+            solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'k2'>) ) @ #vk.21 )
+              case c_h
+              by contradiction /* cyclic */
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma keys_fresh_server [reuse]:
+  all-traces
+  "∀ psk1 psk2 E1 E2 G kcs1 kcs2 ksc1 ksc2 #i #j.
+    ((KeysS( psk1, E1, G, kcs1, ksc1 ) @ #i) ∧
+     (KeysS( psk2, E2, G, kcs2, ksc2 ) @ #j)) ⇒
+    (#i = #j)"
+/*
+guarded formula characterizing all counter-examples:
+"∃ psk1 psk2 E1 E2 G kcs1 kcs2 ksc1 ksc2 #i #j.
+  (KeysS( psk1, E1, G, kcs1, ksc1 ) @ #i) ∧
+  (KeysS( psk2, E2, G, kcs2, ksc2 ) @ #j)
+ ∧
+  ¬(#i = #j)"
+*/
+simplify
+solve( (#i < #j)  ∥ (#j < #i) )
+  case case_1
+  solve( KeysS( psk1, E1, G, kcs1, ksc1 ) @ #i )
+    case Server_Reply_Bad
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk1 ) ▶₁ #i )
+        case Provision
+        solve( KeysS( psk2, E2, 'g'^~es, kcs2, ksc2 ) @ #j )
+          case Server_Reply_Bad
+          by contradiction /* cyclic */
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk1 ) ▶₁ #i )
+        case Provision
+        solve( KeysS( psk2, E2, 'g'^~es, kcs2, ksc2 ) @ #j )
+          case Server_Reply_Bad
+          by contradiction /* cyclic */
+        qed
+      qed
+    qed
+  next
+    case Server_Reply_Ok
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk1 ) ▶₁ #i )
+        case Provision
+        solve( KeysS( psk2, E2, 'g'^~es, kcs2, ksc2 ) @ #j )
+          case Server_Reply_Ok
+          by contradiction /* cyclic */
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk1 ) ▶₁ #i )
+        case Provision
+        solve( KeysS( psk2, E2, 'g'^~es, kcs2, ksc2 ) @ #j )
+          case Server_Reply_Ok
+          by contradiction /* cyclic */
+        qed
+      qed
+    qed
+  qed
+next
+  case case_2
+  solve( KeysS( psk1, E1, G, kcs1, ksc1 ) @ #i )
+    case Server_Reply_Bad
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk1 ) ▶₁ #i )
+        case Provision
+        solve( KeysS( psk2, E2, 'g'^~es, kcs2, ksc2 ) @ #j )
+          case Server_Reply_Bad
+          by contradiction /* cyclic */
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk1 ) ▶₁ #i )
+        case Provision
+        solve( KeysS( psk2, E2, 'g'^~es, kcs2, ksc2 ) @ #j )
+          case Server_Reply_Bad
+          by contradiction /* cyclic */
+        qed
+      qed
+    qed
+  next
+    case Server_Reply_Ok
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk1 ) ▶₁ #i )
+        case Provision
+        solve( KeysS( psk2, E2, 'g'^~es, kcs2, ksc2 ) @ #j )
+          case Server_Reply_Ok
+          by contradiction /* cyclic */
+        qed
+      qed
+    next
+      case Ops_case_2
+      solve( !Key( $C, $S, kid, psk1 ) ▶₁ #i )
+        case Provision
+        solve( KeysS( psk2, E2, 'g'^~es, kcs2, ksc2 ) @ #j )
+          case Server_Reply_Ok
+          by contradiction /* cyclic */
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma keys_fresh_client [reuse]:
+  all-traces
+  "∀ psk1 psk2 E G1 G2 kcs1 kcs2 ksc1 ksc2 #i #j.
+    ((KeysC( psk1, E, G1, kcs1, ksc1 ) @ #i) ∧
+     (KeysC( psk2, E, G2, kcs2, ksc2 ) @ #j)) ⇒
+    (#i = #j)"
+/*
+guarded formula characterizing all counter-examples:
+"∃ psk1 psk2 E G1 G2 kcs1 kcs2 ksc1 ksc2 #i #j.
+  (KeysC( psk1, E, G1, kcs1, ksc1 ) @ #i) ∧
+  (KeysC( psk2, E, G2, kcs2, ksc2 ) @ #j)
+ ∧
+  ¬(#i = #j)"
+*/
+simplify
+solve( (#i < #j)  ∥ (#j < #i) )
+  case case_1
+  solve( KeysC( psk1, E, G1, kcs1, ksc1 ) @ #i )
+    case Client_Finish_Read
+    solve( Client1( $C, $S, 'RRQ', kid, psk1, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( KeysC( psk2, 'g'^~ec, G2, kcs2, ksc2 ) @ #j )
+        case Client_Finish_Read
+        solve( Client1( $C.1, $S.1, 'RRQ', kid.1, psk2, ~ec, name.1, opts.1
+               ) ▶₀ #j )
+          case Client_Request
+          by contradiction /* cyclic */
+        qed
+      next
+        case Client_Finish_Write
+        by solve( Client1( $C.1, $S.1, 'WRQ', kid.1, psk2, ~ec, name.1, opts.1
+                  ) ▶₀ #j )
+      qed
+    qed
+  next
+    case Client_Finish_Write
+    solve( Client1( $C, $S, 'WRQ', kid, psk1, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( KeysC( psk2, 'g'^~ec, G2, kcs2, ksc2 ) @ #j )
+        case Client_Finish_Read
+        by solve( Client1( $C.1, $S.1, 'RRQ', kid.1, psk2, ~ec, name.1, opts.1
+                  ) ▶₀ #j )
+      next
+        case Client_Finish_Write
+        solve( Client1( $C.1, $S.1, 'WRQ', kid.1, psk2, ~ec, name.1, opts.1
+               ) ▶₀ #j )
+          case Client_Request
+          by contradiction /* cyclic */
+        qed
+      qed
+    qed
+  qed
+next
+  case case_2
+  solve( KeysC( psk1, E, G1, kcs1, ksc1 ) @ #i )
+    case Client_Finish_Read
+    solve( Client1( $C, $S, 'RRQ', kid, psk1, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( KeysC( psk2, 'g'^~ec, G2, kcs2, ksc2 ) @ #j )
+        case Client_Finish_Read
+        solve( Client1( $C.1, $S.1, 'RRQ', kid.1, psk2, ~ec, name.1, opts.1
+               ) ▶₀ #j )
+          case Client_Request
+          by contradiction /* cyclic */
+        qed
+      next
+        case Client_Finish_Write
+        by solve( Client1( $C.1, $S.1, 'WRQ', kid.1, psk2, ~ec, name.1, opts.1
+                  ) ▶₀ #j )
+      qed
+    qed
+  next
+    case Client_Finish_Write
+    solve( Client1( $C, $S, 'WRQ', kid, psk1, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( KeysC( psk2, 'g'^~ec, G2, kcs2, ksc2 ) @ #j )
+        case Client_Finish_Read
+        by solve( Client1( $C.1, $S.1, 'RRQ', kid.1, psk2, ~ec, name.1, opts.1
+                  ) ▶₀ #j )
+      next
+        case Client_Finish_Write
+        solve( Client1( $C.1, $S.1, 'WRQ', kid.1, psk2, ~ec, name.1, opts.1
+               ) ▶₀ #j )
+          case Client_Request
+          by contradiction /* cyclic */
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma client_keys_match [reuse]:
+  all-traces
+  "∀ psk E G kcs ksc #i.
+    (KeysC( psk, E, G, kcs, ksc ) @ #i) ⇒
+    ((∃ #j. (KeysS( psk, E, G, kcs, ksc ) @ #j) ∧ (#j < #i)) ∨
+     (∃ #r. (Reveal( psk ) @ #r) ∧ (#r < #i)))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ psk E G kcs ksc #i.
+  (KeysC( psk, E, G, kcs, ksc ) @ #i)
+ ∧
+  (∀ #j. (KeysS( psk, E, G, kcs, ksc ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i))"
+*/
+simplify
+solve( KeysC( psk, E, G, kcs, ksc ) @ #i )
+  case Client_Finish_Read
+  solve( Client1( $C, $S, 'RRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+    case Client_Request
+    solve( !KU( senc(<'p2', 'g'^~ec, G, neg(~opts)>,
+                     h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 'k2'>))
+           ) @ #vk.4 )
+      case Server_Reply_Bad
+      by contradiction /* from formulas */
+    next
+      case Server_Reply_Ok
+      by contradiction /* from formulas */
+    next
+      case c_senc
+      solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 'k2'>) ) @ #vk.7 )
+        case c_h
+        solve( !KU( ~psk ) @ #vk.15 )
+          case Reveal_PSK
+          by contradiction /* from formulas */
+        qed
+      qed
+    qed
+  qed
+next
+  case Client_Finish_Write
+  solve( Client1( $C, $S, 'WRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+    case Client_Request
+    solve( !KU( senc(<'p2', 'g'^~ec, G, neg(~opts)>,
+                     h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'k2'>))
+           ) @ #vk.4 )
+      case Server_Reply_Bad
+      by contradiction /* from formulas */
+    next
+      case Server_Reply_Ok
+      by contradiction /* from formulas */
+    next
+      case c_senc
+      solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'k2'>) ) @ #vk.7 )
+        case c_h
+        solve( !KU( ~psk ) @ #vk.15 )
+          case Reveal_PSK
+          by contradiction /* from formulas */
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma client_authenticates_server:
+  all-traces
+  "∀ C S t psk #i.
+    (ClientCommit( C, S, t, psk ) @ #i) ⇒
+    ((∃ #j. (ServerRunning( S, C, t ) @ #j) ∧ (#j < #i)) ∨
+     (∃ #r. (Reveal( psk ) @ #r) ∧ (#r < #i)))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ C S t psk #i.
+  (ClientCommit( C, S, t, psk ) @ #i)
+ ∧
+  (∀ #j. (ServerRunning( S, C, t ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i))"
+*/
+simplify
+solve( ClientCommit( C, S, t, psk ) @ #i )
+  case Client_Finish_Read
+  solve( (∃ #j.
+           (KeysS( psk, 'g'^~ec, G, h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 'c2s'>),
+                   h(<psk, 'RRQ', kid, 'g'^~ec, G, z, 's2c'>)
+            ) @ #j)
+          ∧
+           #j < #i)  ∥
+         (∃ #r. (Reveal( psk ) @ #r) ∧ #r < #i) )
+    case case_1
+    solve( Client1( $C, $S, 'RRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( KeysS( ~psk, 'g'^~ec, G,
+                    h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 'c2s'>),
+                    h(<~psk, 'RRQ', ~kid, 'g'^~ec, G, z, 's2c'>)
+             ) @ #j )
+        case Server_Reply_Bad
+        solve( !Op( 'RRQ' ) ▶₀ #j )
+          case Ops
+          solve( !Key( $C.1, $S.1, ~kid, ~psk ) ▶₁ #j )
+            case Provision
+            solve( !KU( senc(<'p2', 'g'^~ec, 'g'^~es, neg(~opts)>,
+                             h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'k2'>))
+                   ) @ #vk.4 )
+              case Server_Reply_Bad
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^~ec, name.1, ~opts>,
+                               h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'k1'>))
+                     ) @ #vk.11 )
+                case Client_Request
+                by contradiction /* from formulas */
+              next
+                case c_senc
+                solve( !KU( ~opts ) @ #vk.20 )
+                  case Client_Request
+                  solve( !KU( ~psk ) @ #vk.25 )
+                    case Reveal_PSK
+                    by contradiction /* from formulas */
+                  qed
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'k2'>)
+                     ) @ #vk.15 )
+                case c_h
+                solve( !KU( ~psk ) @ #vk.23 )
+                  case Reveal_PSK
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        qed
+      next
+        case Server_Reply_Ok
+        solve( !Op( 'RRQ' ) ▶₀ #j )
+          case Ops
+          solve( !Key( $C.1, $S.1, ~kid, ~psk ) ▶₁ #j )
+            case Provision
+            solve( !KU( senc(<'p2', 'g'^~ec, 'g'^~es, neg(~opts)>,
+                             h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'k2'>))
+                   ) @ #vk.4 )
+              case Server_Reply_Ok
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^~ec, name.1, ~opts>,
+                               h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'k1'>))
+                     ) @ #vk.11 )
+                case Client_Request
+                by contradiction /* from formulas */
+              next
+                case c_senc
+                solve( !KU( ~opts ) @ #vk.20 )
+                  case Client_Request
+                  solve( !KU( ~psk ) @ #vk.25 )
+                    case Reveal_PSK
+                    by contradiction /* from formulas */
+                  qed
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'k2'>)
+                     ) @ #vk.15 )
+                case c_h
+                solve( !KU( ~psk ) @ #vk.23 )
+                  case Reveal_PSK
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case case_2
+    by contradiction /* from formulas */
+  qed
+next
+  case Client_Finish_Write
+  solve( (∃ #j.
+           (KeysS( psk, 'g'^~ec, G, h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>),
+                   h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 's2c'>)
+            ) @ #j)
+          ∧
+           #j < #i)  ∥
+         (∃ #r. (Reveal( psk ) @ #r) ∧ #r < #i) )
+    case case_1
+    solve( Client1( $C, $S, 'WRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+      case Client_Request
+      solve( KeysS( ~psk, 'g'^~ec, G,
+                    h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'c2s'>),
+                    h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 's2c'>)
+             ) @ #j )
+        case Server_Reply_Bad
+        solve( !Op( 'WRQ' ) ▶₀ #j )
+          case Ops
+          solve( !Key( $C.1, $S.1, ~kid, ~psk ) ▶₁ #j )
+            case Provision
+            solve( !KU( senc(<'p2', 'g'^~ec, 'g'^~es, neg(~opts)>,
+                             h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'k2'>))
+                   ) @ #vk.4 )
+              case Server_Reply_Bad
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, 'g'^~ec, name.1, ~opts>,
+                               h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'k1'>))
+                     ) @ #vk.11 )
+                case Client_Request
+                by contradiction /* from formulas */
+              next
+                case c_senc
+                solve( !KU( ~opts ) @ #vk.20 )
+                  case Client_Request
+                  solve( !KU( ~psk ) @ #vk.25 )
+                    case Reveal_PSK
+                    by contradiction /* from formulas */
+                  qed
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'k2'>)
+                     ) @ #vk.15 )
+                case c_h
+                solve( !KU( ~psk ) @ #vk.23 )
+                  case Reveal_PSK
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        qed
+      next
+        case Server_Reply_Ok
+        solve( !Op( 'WRQ' ) ▶₀ #j )
+          case Ops
+          solve( !Key( $C.1, $S.1, ~kid, ~psk ) ▶₁ #j )
+            case Provision
+            solve( !KU( senc(<'p2', 'g'^~ec, 'g'^~es, neg(~opts)>,
+                             h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'k2'>))
+                   ) @ #vk.4 )
+              case Server_Reply_Ok
+              solve( !KU( senc(<'p1', 'WRQ', ~kid, 'g'^~ec, name.1, ~opts>,
+                               h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'k1'>))
+                     ) @ #vk.11 )
+                case Client_Request
+                by contradiction /* from formulas */
+              next
+                case c_senc
+                solve( !KU( ~opts ) @ #vk.20 )
+                  case Client_Request
+                  solve( !KU( ~psk ) @ #vk.25 )
+                    case Reveal_PSK
+                    by contradiction /* from formulas */
+                  qed
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'k2'>)
+                     ) @ #vk.15 )
+                case c_h
+                solve( !KU( ~psk ) @ #vk.23 )
+                  case Reveal_PSK
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case case_2
+    by contradiction /* from formulas */
+  qed
+qed
+
+lemma server_authenticates_client_injective:
+  all-traces
+  "∀ S C t psk #i.
+    (ServerCommit( S, C, t, psk ) @ #i) ⇒
+    ((∃ #j.
+       ((ClientRunning( C, S, t ) @ #j) ∧ (#j < #i)) ∧
+       (¬(∃ S2 C2 #i2.
+           (ServerCommit( S2, C2, t, psk ) @ #i2) ∧ (¬(#i2 = #i))))) ∨
+     (∃ #r. (Reveal( psk ) @ #r) ∧ (#r < #i)))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S C t psk #i.
+  (ServerCommit( S, C, t, psk ) @ #i)
+ ∧
+  (∀ #j.
+    (ClientRunning( C, S, t ) @ #j)
+   ⇒
+    ((¬(#j < #i)) ∨
+     (∃ S2 C2 #i2. (ServerCommit( S2, C2, t, psk ) @ #i2) ∧ ¬(#i2 = #i)))) ∧
+  (∀ #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i))"
+*/
+simplify
+solve( ServerCommit( S, C, t, psk ) @ #i )
+  case Server_Error_Read
+  solve( Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'bad' ) ▶₀ #i )
+    case Server_Reply_Bad
+    solve( splitEqs(1) )
+      case split_case_1
+      solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                       <h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>), 'ACK', '0'>)
+             ) @ #vk.4 )
+        case Client_Read_Data
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, E, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, E, 'k1'>))
+               ) @ #vk.12 )
+          case Client_Request
+          by contradiction /* non-normal terms */
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Write_Next
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, E, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, E, 'k1'>))
+               ) @ #vk.12 )
+          case Client_Request
+          by contradiction /* non-normal terms */
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.25 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    next
+      case split_case_2
+      solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                       <h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>), 'ACK', '0'>)
+             ) @ #vk.4 )
+        case Client_Finish_Read
+        solve( (∃ #j.
+                 (KeysS( ~psk, 'g'^~ec, 'g'^~es,
+                         h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                         h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>)
+                  ) @ #j)
+                ∧
+                 #j < #vr.3)  ∥
+               (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.3) )
+          case case_1
+          solve( KeysS( ~psk, 'g'^~ec, 'g'^~es,
+                        h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                        h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>)
+                 ) @ #vr )
+            case Server_Reply_Bad
+            solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^~ec, name, opts>,
+                             h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'k1'>))
+                   ) @ #vk.11 )
+              case Client_Request
+              solve( (#i2 < #i)  ∥ (#i < #i2) )
+                case case_1
+                solve( ServerCommit( S2, C2,
+                                     <'RRQ', h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), 
+                                      h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name, 
+                                      ~opts>,
+                                     ~psk
+                       ) @ #i2 )
+                  case Server_Error_Read
+                  solve( Server1( $S.1, $C.1, 'RRQ', ~psk,
+                                  h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                  h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                  ~opts, 'bad'
+                         ) ▶₀ #i2 )
+                    case Server_Reply_Bad
+                    by contradiction /* cyclic */
+                  qed
+                next
+                  case Server_Read_First
+                  by solve( Server1( $S.1, $C.1, 'RRQ', ~psk,
+                                     h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                     h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                     ~opts, 'ok'
+                            ) ▶₀ #i2 )
+                qed
+              next
+                case case_2
+                solve( ServerCommit( S2, C2,
+                                     <'RRQ', h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), 
+                                      h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name, 
+                                      ~opts>,
+                                     ~psk
+                       ) @ #i2 )
+                  case Server_Error_Read
+                  solve( Server1( $S.1, $C.1, 'RRQ', ~psk,
+                                  h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                  h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                  ~opts, 'bad'
+                         ) ▶₀ #i2 )
+                    case Server_Reply_Bad
+                    by contradiction /* cyclic */
+                  qed
+                next
+                  case Server_Read_First
+                  by solve( Server1( $S.1, $C.1, 'RRQ', ~psk,
+                                     h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                     h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                     ~opts, 'ok'
+                            ) ▶₀ #i2 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'k1'>) ) @ #vk.21 )
+                case c_h
+                solve( !KU( ~psk ) @ #vk.30 )
+                  case Reveal_PSK
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case case_2
+          by contradiction /* from formulas */
+        qed
+      next
+        case Client_Read_Data
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, x^x.1, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, x^x.1, 'k1'>))
+               ) @ #vk.12 )
+          case Client_Request
+          by solve( CRead( $C.1, $S.1, psk.1,
+                           h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), ksc, '0'
+                    ) ▶₀ #vr.3 )
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Write_Next
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, x^x.1, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, x^x.1, 'k1'>))
+               ) @ #vk.12 )
+          case Client_Request
+          by solve( SWrite( $S.1, $C.1, psk.1, kcs,
+                            h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), '0'
+                    ) ▶₀ #vr.3 )
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+               ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.25 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    next
+      case split_case_3
+      solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                       <h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'>), 'ACK', 
+                        '0'>)
+             ) @ #vk.4 )
+        case Client_Read_Data
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, DH_neutral, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>))
+               ) @ #vk.12 )
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Write_Next
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, DH_neutral, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>))
+               ) @ #vk.12 )
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                      >)
+               ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.26 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    qed
+  qed
+next
+  case Server_Error_Write
+  solve( Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'bad' ) ▶₀ #i )
+    case Server_Reply_Bad
+    solve( splitEqs(1) )
+      case split_case_1
+      solve( !KU( senc(<'hdr', 'DATA', w(succ('0')), f>,
+                       <h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>), 'DATA', succ('0')>)
+             ) @ #vk.4 )
+        case Client_Write_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, E, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, E, 'k1'>))
+               ) @ #vk.11 )
+          case Client_Request
+          by contradiction /* non-normal terms */
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Read_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, E, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, E, 'k1'>))
+               ) @ #vk.11 )
+          case Client_Request
+          by contradiction /* non-normal terms */
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.25 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    next
+      case split_case_2
+      solve( !KU( senc(<'hdr', 'DATA', w(succ('0')), f>,
+                       <h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>), 'DATA', 
+                        succ('0')>)
+             ) @ #vk.4 )
+        case Client_Finish_Write
+        solve( (∃ #j.
+                 (KeysS( ~psk, 'g'^~ec, 'g'^~es,
+                         h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                         h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>)
+                  ) @ #j)
+                ∧
+                 #j < #vr.3)  ∥
+               (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.3) )
+          case case_1
+          solve( KeysS( ~psk, 'g'^~ec, 'g'^~es,
+                        h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                        h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>)
+                 ) @ #vr )
+            case Server_Reply_Bad
+            solve( !KU( senc(<'p1', 'WRQ', ~kid, 'g'^~ec, name, opts>,
+                             h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'k1'>))
+                   ) @ #vk.11 )
+              case Client_Request
+              solve( (#i2 < #i)  ∥ (#i < #i2) )
+                case case_1
+                solve( ServerCommit( S2, C2,
+                                     <'WRQ', h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), 
+                                      h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name, 
+                                      ~opts>,
+                                     ~psk
+                       ) @ #i2 )
+                  case Server_Error_Write
+                  solve( Server1( $S.1, $C.1, 'WRQ', ~psk,
+                                  h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                  h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                  ~opts, 'bad'
+                         ) ▶₀ #i2 )
+                    case Server_Reply_Bad
+                    by contradiction /* cyclic */
+                  qed
+                next
+                  case Server_Write_First
+                  by solve( Server1( $S.1, $C.1, 'WRQ', ~psk,
+                                     h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                     h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                     ~opts, 'ok'
+                            ) ▶₀ #i2 )
+                qed
+              next
+                case case_2
+                solve( ServerCommit( S2, C2,
+                                     <'WRQ', h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), 
+                                      h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name, 
+                                      ~opts>,
+                                     ~psk
+                       ) @ #i2 )
+                  case Server_Error_Write
+                  solve( Server1( $S.1, $C.1, 'WRQ', ~psk,
+                                  h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                  h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                  ~opts, 'bad'
+                         ) ▶₀ #i2 )
+                    case Server_Reply_Bad
+                    by contradiction /* cyclic */
+                  qed
+                next
+                  case Server_Write_First
+                  by solve( Server1( $S.1, $C.1, 'WRQ', ~psk,
+                                     h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                     h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                     ~opts, 'ok'
+                            ) ▶₀ #i2 )
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'k1'>) ) @ #vk.21 )
+                case c_h
+                solve( !KU( ~psk ) @ #vk.30 )
+                  case Reveal_PSK
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case case_2
+          by contradiction /* from formulas */
+        qed
+      next
+        case Client_Write_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, x^x.1, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, x^x.1, 'k1'>))
+               ) @ #vk.11 )
+          case Client_Request
+          by solve( CWrite( $C.1, $S.1, psk.1,
+                            h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), ksc, '0',
+                            E, G
+                    ) ▶₀ #vr.3 )
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Read_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, x^x.1, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, x^x.1, 'k1'>))
+               ) @ #vk.11 )
+          case Client_Request
+          by solve( SRead( $S.1, $C.1, psk.1, kcs,
+                           h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), '0'
+                    ) ▶₀ #vr.3 )
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+               ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.25 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    next
+      case split_case_3
+      solve( !KU( senc(<'hdr', 'DATA', w(succ('0')), f>,
+                       <h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'>), 'DATA', 
+                        succ('0')>)
+             ) @ #vk.4 )
+        case Client_Write_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, DH_neutral, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>))
+               ) @ #vk.11 )
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Read_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, DH_neutral, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>))
+               ) @ #vk.11 )
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                      >)
+               ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.26 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    qed
+  qed
+next
+  case Server_Read_First
+  solve( Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'ok' ) ▶₀ #i )
+    case Server_Reply_Ok
+    solve( splitEqs(1) )
+      case split_case_1
+      solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                       <h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>), 'ACK', '0'>)
+             ) @ #vk.4 )
+        case Client_Read_Data
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, E, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, E, 'k1'>))
+               ) @ #vk.12 )
+          case Client_Request
+          by contradiction /* non-normal terms */
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Write_Next
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, E, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, E, 'k1'>))
+               ) @ #vk.12 )
+          case Client_Request
+          by contradiction /* non-normal terms */
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.25 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    next
+      case split_case_2
+      solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                       <h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>), 'ACK', '0'>)
+             ) @ #vk.4 )
+        case Client_Finish_Read
+        solve( (∃ #j.
+                 (KeysS( ~psk, 'g'^~ec, 'g'^~es,
+                         h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                         h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>)
+                  ) @ #j)
+                ∧
+                 #j < #vr.3)  ∥
+               (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.3) )
+          case case_1
+          solve( KeysS( ~psk, 'g'^~ec, 'g'^~es,
+                        h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                        h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>)
+                 ) @ #vr )
+            case Server_Reply_Ok
+            solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^~ec, name, opts>,
+                             h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'k1'>))
+                   ) @ #vk.11 )
+              case Client_Request
+              solve( (#i2 < #i)  ∥ (#i < #i2) )
+                case case_1
+                solve( ServerCommit( S2, C2,
+                                     <'RRQ', h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), 
+                                      h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name, 
+                                      ~opts>,
+                                     ~psk
+                       ) @ #i2 )
+                  case Server_Error_Read
+                  by solve( Server1( $S.1, $C.1, 'RRQ', ~psk,
+                                     h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                     h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                     ~opts, 'bad'
+                            ) ▶₀ #i2 )
+                next
+                  case Server_Read_First
+                  solve( Server1( $S.1, $C.1, 'RRQ', ~psk,
+                                  h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                  h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                  ~opts, 'ok'
+                         ) ▶₀ #i2 )
+                    case Server_Reply_Ok
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case case_2
+                solve( ServerCommit( S2, C2,
+                                     <'RRQ', h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), 
+                                      h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name, 
+                                      ~opts>,
+                                     ~psk
+                       ) @ #i2 )
+                  case Server_Error_Read
+                  by solve( Server1( $S.1, $C.1, 'RRQ', ~psk,
+                                     h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                     h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                     ~opts, 'bad'
+                            ) ▶₀ #i2 )
+                next
+                  case Server_Read_First
+                  solve( Server1( $S.1, $C.1, 'RRQ', ~psk,
+                                  h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                  h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                  ~opts, 'ok'
+                         ) ▶₀ #i2 )
+                    case Server_Reply_Ok
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'k1'>) ) @ #vk.21 )
+                case c_h
+                solve( !KU( ~psk ) @ #vk.30 )
+                  case Reveal_PSK
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case case_2
+          by contradiction /* from formulas */
+        qed
+      next
+        case Client_Read_Data
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, x^x.1, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, x^x.1, 'k1'>))
+               ) @ #vk.12 )
+          case Client_Request
+          by solve( CRead( $C.1, $S.1, psk.1,
+                           h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), ksc, '0'
+                    ) ▶₀ #vr.3 )
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Write_Next
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, x^x.1, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, x^x.1, 'k1'>))
+               ) @ #vk.12 )
+          case Client_Request
+          by solve( SWrite( $S.1, $C.1, psk.1, kcs,
+                            h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), '0'
+                    ) ▶₀ #vr.3 )
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'RRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+               ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.25 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    next
+      case split_case_3
+      solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                       <h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'>), 'ACK', 
+                        '0'>)
+             ) @ #vk.4 )
+        case Client_Read_Data
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, DH_neutral, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>))
+               ) @ #vk.12 )
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Write_Next
+        solve( !KU( senc(<'p1', 'RRQ', ~kid, DH_neutral, name, opts>,
+                         h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>))
+               ) @ #vk.12 )
+          case c_senc
+          solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.20 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.29 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                      >)
+               ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.26 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    qed
+  qed
+next
+  case Server_Write_First
+  solve( Server1( $S, $C, 'WRQ', psk, kcs, ksc, name, opts, 'ok' ) ▶₀ #i )
+    case Server_Reply_Ok
+    solve( splitEqs(1) )
+      case split_case_1
+      solve( !KU( senc(<'hdr', 'DATA', w(succ('0')), f>,
+                       <h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>), 'DATA', succ('0')>)
+             ) @ #vk.4 )
+        case Client_Write_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, E, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, E, 'k1'>))
+               ) @ #vk.11 )
+          case Client_Request
+          by contradiction /* non-normal terms */
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Read_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, E, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, E, 'k1'>))
+               ) @ #vk.11 )
+          case Client_Request
+          by contradiction /* non-normal terms */
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'WRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.25 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    next
+      case split_case_2
+      solve( !KU( senc(<'hdr', 'DATA', w(succ('0')), f>,
+                       <h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>), 'DATA', 
+                        succ('0')>)
+             ) @ #vk.4 )
+        case Client_Finish_Write
+        solve( (∃ #j.
+                 (KeysS( ~psk, 'g'^~ec, 'g'^~es,
+                         h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                         h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>)
+                  ) @ #j)
+                ∧
+                 #j < #vr.3)  ∥
+               (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.3) )
+          case case_1
+          solve( KeysS( ~psk, 'g'^~ec, 'g'^~es,
+                        h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                        h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>)
+                 ) @ #vr )
+            case Server_Reply_Ok
+            solve( !KU( senc(<'p1', 'WRQ', ~kid, 'g'^~ec, name, opts>,
+                             h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'k1'>))
+                   ) @ #vk.11 )
+              case Client_Request
+              solve( (#i2 < #i)  ∥ (#i < #i2) )
+                case case_1
+                solve( ServerCommit( S2, C2,
+                                     <'WRQ', h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), 
+                                      h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name, 
+                                      ~opts>,
+                                     ~psk
+                       ) @ #i2 )
+                  case Server_Error_Write
+                  by solve( Server1( $S.1, $C.1, 'WRQ', ~psk,
+                                     h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                     h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                     ~opts, 'bad'
+                            ) ▶₀ #i2 )
+                next
+                  case Server_Write_First
+                  solve( Server1( $S.1, $C.1, 'WRQ', ~psk,
+                                  h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                  h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                  ~opts, 'ok'
+                         ) ▶₀ #i2 )
+                    case Server_Reply_Ok
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case case_2
+                solve( ServerCommit( S2, C2,
+                                     <'WRQ', h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), 
+                                      h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name, 
+                                      ~opts>,
+                                     ~psk
+                       ) @ #i2 )
+                  case Server_Error_Write
+                  by solve( Server1( $S.1, $C.1, 'WRQ', ~psk,
+                                     h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                     h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                     ~opts, 'bad'
+                            ) ▶₀ #i2 )
+                next
+                  case Server_Write_First
+                  solve( Server1( $S.1, $C.1, 'WRQ', ~psk,
+                                  h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                  h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>), ~name,
+                                  ~opts, 'ok'
+                         ) ▶₀ #i2 )
+                    case Server_Reply_Ok
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'k1'>) ) @ #vk.21 )
+                case c_h
+                solve( !KU( ~psk ) @ #vk.30 )
+                  case Reveal_PSK
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case case_2
+          by contradiction /* from formulas */
+        qed
+      next
+        case Client_Write_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, x^x.1, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, x^x.1, 'k1'>))
+               ) @ #vk.11 )
+          case Client_Request
+          by solve( CWrite( $C.1, $S.1, psk.1,
+                            h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), ksc, '0',
+                            E, G
+                    ) ▶₀ #vr.3 )
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Read_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, x^x.1, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, x^x.1, 'k1'>))
+               ) @ #vk.11 )
+          case Client_Request
+          by solve( SRead( $S.1, $C.1, psk.1, kcs,
+                           h(<~psk, 'WRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>), '0'
+                    ) ▶₀ #vr.3 )
+        next
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'WRQ', ~kid, x^x.1, 'g'^~es, x^(~es*x.1), 'c2s'>)
+               ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.25 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    next
+      case split_case_3
+      solve( !KU( senc(<'hdr', 'DATA', w(succ('0')), f>,
+                       <h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'>), 'DATA', 
+                        succ('0')>)
+             ) @ #vk.4 )
+        case Client_Write_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, DH_neutral, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>))
+               ) @ #vk.11 )
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case Server_Read_Next
+        solve( !KU( senc(<'p1', 'WRQ', ~kid, DH_neutral, name, opts>,
+                         h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>))
+               ) @ #vk.11 )
+          case c_senc
+          solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.21 )
+            case c_h
+            solve( !KU( ~psk ) @ #vk.30 )
+              case Reveal_PSK
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      next
+        case c_senc
+        solve( !KU( h(<~psk, 'WRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                      >)
+               ) @ #vk.19 )
+          case c_h
+          solve( !KU( ~psk ) @ #vk.26 )
+            case Reveal_PSK
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma error_only_after_proof:
+  all-traces
+  "∀ sid cd #i.
+    (ErrorSent( sid, cd ) @ #i) ⇒
+    ((∃ #j. (ClientProof( sid ) @ #j) ∧ (#j < #i)) ∨
+     (∃ psk #r. (Reveal( psk ) @ #r) ∧ (#r < #i)))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ sid cd #i.
+  (ErrorSent( sid, cd ) @ #i)
+ ∧
+  (∀ #j. (ClientProof( sid ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ psk #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i))"
+*/
+simplify
+solve( !Op( op ) ▶₀ #i )
+  case Ops_case_1
+  solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+    case Provision
+    solve( splitEqs(0) )
+      case split_case_2
+      solve( !KU( senc(<'p1', 'RRQ', ~kid, x^x.1, name, opts>,
+                       h(<~psk, 'RRQ', ~kid, x^x.1, 'k1'>))
+             ) @ #vk.6 )
+        case Client_Request
+        solve( !KU( ~kid ) @ #vk.4 )
+          case Client_Request_case_1
+          solve( !KU( 'g'^~ec ) @ #vk.6 )
+            case Client_Request
+            SOLVED // trace found
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma data_sent_forward_secrecy:
+  all-traces
+  "∀ S sid d psk #i #k.
+    ((SentData( S, sid, succ('0'), d, psk ) @ #i) ∧ (K( d ) @ #k)) ⇒
+    ((∃ #r. (Reveal( psk ) @ #r) ∧ (#r < #i)) ∨
+     ((∃ #r. Reveal( psk ) @ #r) ∧
+      (∃ E G #h.
+        (HS( psk, E, G ) @ #h) ∧
+        ((∃ #e. RevEph( E ) @ #e) ∨ (∃ #e. RevEph( G ) @ #e)))))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S sid d psk #i #k.
+  (SentData( S, sid, succ('0'), d, psk ) @ #i) ∧ (K( d ) @ #k)
+ ∧
+  (∀ #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i)) ∧
+  (((∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥) ∨
+    (∀ E G #h.
+      (HS( psk, E, G ) @ #h)
+     ⇒
+      (∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥))))"
+*/
+simplify
+solve( (∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥)  ∥
+       (∀ E G #h.
+         (HS( psk, E, G ) @ #h)
+        ⇒
+         (∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥)) )
+  case case_1
+  solve( SentData( S, sid, succ('0'), d, psk ) @ #i )
+    case Server_Read_First
+    solve( Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'ok' ) ▶₀ #i )
+      case Server_Reply_Ok
+      solve( !KU( ~d ) @ #vk )
+        case Server_Read_First
+        solve( !KU( ~psk ) @ #vk.22 )
+          case Reveal_PSK
+          by contradiction /* from formulas */
+        qed
+      qed
+    qed
+  next
+    case Server_Read_Next
+    solve( !KU( ~d ) @ #vk )
+      case Server_Read_Next
+      by solve( SRead( $S, $C, psk, kcs, ksc, '0' ) ▶₀ #i )
+    qed
+  qed
+next
+  case case_2
+  solve( SentData( S, sid, succ('0'), d, psk ) @ #i )
+    case Server_Read_First
+    solve( Server1( $S, $C, 'RRQ', psk, kcs, ksc, name, opts, 'ok' ) ▶₀ #i )
+      case Server_Reply_Ok
+      solve( !KU( ~d ) @ #vk )
+        case Server_Read_First
+        solve( !KU( ~psk ) @ #vk.22 )
+          case Reveal_PSK
+          solve( splitEqs(1) )
+            case split_case_1
+            solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                             <h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>), 'ACK', '0'>)
+                   ) @ #vk.9 )
+              case Client_Read_Data
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, E, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, E, 'k1'>))
+                     ) @ #vk.20 )
+                case Client_Request
+                by contradiction /* non-normal terms */
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'k1'>) ) @ #vk.35 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            next
+              case Server_Write_Next
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, E, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, E, 'k1'>))
+                     ) @ #vk.20 )
+                case Client_Request
+                by contradiction /* non-normal terms */
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'k1'>) ) @ #vk.35 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( h(<~psk, 'RRQ', ~kid, E, 'g'^~es, E^~es, 'c2s'>) ) @ #vk.35 )
+                case c_h
+                by contradiction /* cyclic */
+              qed
+            qed
+          next
+            case split_case_2
+            solve( !KU( x^(~es*x.1) ) @ #vk.26 )
+              case Client_Request_case_1
+              solve( !KU( ~es ) @ #vk.28 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Client_Request_case_2
+              solve( !KU( ~es ) @ #vk.29 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Client_Request_case_3
+              solve( !KU( ~es ) @ #vk.28 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Client_Request_case_4
+              solve( !KU( ~es ) @ #vk.29 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Server_Reply_Bad_case_1
+              solve( !KU( ~es ) @ #vk.34 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Server_Reply_Bad_case_2
+              solve( !KU( ~es.1 ) @ #vk.35 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Server_Reply_Bad_case_3
+              solve( !KU( ~es ) @ #vk.35 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Server_Reply_Bad_case_4
+              solve( !KU( ~es.1 ) @ #vk.36 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Server_Reply_Ok_case_1
+              solve( !KU( ~es ) @ #vk.34 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Server_Reply_Ok_case_2
+              solve( !KU( ~es.1 ) @ #vk.35 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Server_Reply_Ok_case_3
+              solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                               <h(<~psk, 'RRQ', ~kid, 'g'^x, 'g'^~es, 'g'^(~es*x), 'c2s'>), 'ACK', '0'>)
+                     ) @ #vk.10 )
+                case Client_Finish_Read
+                solve( (∃ #j.
+                         (KeysS( ~psk, 'g'^~ec, 'g'^~es,
+                                 h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                 h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>)
+                          ) @ #j)
+                        ∧
+                         #j < #vr.13)  ∥
+                       (∃ #r. (Reveal( ~psk ) @ #r) ∧ #r < #vr.13) )
+                  case case_1
+                  solve( KeysS( ~psk, 'g'^~ec, 'g'^~es,
+                                h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 'c2s'>),
+                                h(<~psk, 'RRQ', ~kid, 'g'^~ec, 'g'^~es, 'g'^(~ec*~es), 's2c'>)
+                         ) @ #vr )
+                    case Server_Reply_Ok
+                    solve( !KU( ~ec ) @ #vk.30 )
+                      case Reveal_Eph
+                      by contradiction /* from formulas */
+                    qed
+                  qed
+                next
+                  case case_2
+                  by contradiction /* from formulas */
+                qed
+              next
+                case Client_Read_Data
+                solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^x, name, opts>,
+                                 h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>))
+                       ) @ #vk.23 )
+                  case Client_Request
+                  solve( !KU( ~ec ) @ #vk.30 )
+                    case Reveal_Eph
+                    by contradiction /* from formulas */
+                  qed
+                next
+                  case c_senc
+                  solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>) ) @ #vk.36 )
+                    case c_h
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case Server_Write_Next
+                solve( !KU( senc(<'p1', 'RRQ', ~kid, 'g'^x, name, opts>,
+                                 h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>))
+                       ) @ #vk.23 )
+                  case Client_Request
+                  solve( !KU( ~ec ) @ #vk.30 )
+                    case Reveal_Eph
+                    by contradiction /* from formulas */
+                  qed
+                next
+                  case c_senc
+                  solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^x, 'k1'>) ) @ #vk.36 )
+                    case c_h
+                    by contradiction /* cyclic */
+                  qed
+                qed
+              next
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, 'g'^x, 'g'^~es, 'g'^(~es*x), 'c2s'>)
+                       ) @ #vk.36 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            next
+              case Server_Reply_Ok_case_4
+              solve( !KU( ~es ) @ #vk.35 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case Server_Reply_Ok_case_5
+              solve( !KU( ~es.1 ) @ #vk.36 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            next
+              case c_exp
+              solve( !KU( ~es ) @ #vk.30 )
+                case Reveal_Eph
+                by contradiction /* from formulas */
+              qed
+            qed
+          next
+            case split_case_3
+            solve( !KU( senc(<'hdr', 'ACK', w('0'), 'empty'>,
+                             <h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'>), 'ACK', 
+                              '0'>)
+                   ) @ #vk.9 )
+              case Client_Read_Data
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, DH_neutral, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>))
+                     ) @ #vk.22 )
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.34 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            next
+              case Server_Write_Next
+              solve( !KU( senc(<'p1', 'RRQ', ~kid, DH_neutral, name, opts>,
+                               h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>))
+                     ) @ #vk.22 )
+                case c_senc
+                solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'k1'>) ) @ #vk.34 )
+                  case c_h
+                  by contradiction /* cyclic */
+                qed
+              qed
+            next
+              case c_senc
+              solve( !KU( h(<~psk, 'RRQ', ~kid, DH_neutral, 'g'^~es, DH_neutral, 'c2s'
+                            >)
+                     ) @ #vk.34 )
+                case c_h
+                by contradiction /* cyclic */
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case Server_Read_Next
+    solve( !KU( ~d ) @ #vk )
+      case Server_Read_Next
+      by solve( SRead( $S, $C, psk, kcs, ksc, '0' ) ▶₀ #i )
+    qed
+  qed
+qed
+
+lemma file_uploaded_forward_secrecy:
+  all-traces
+  "∀ C sid f psk E G #i #k.
+    ((Uploaded( C, sid, succ('0'), f, psk, E, G ) @ #i) ∧ (K( f ) @ #k)) ⇒
+    ((∃ #r. (Reveal( psk ) @ #r) ∧ (#r < #i)) ∨
+     ((∃ #r. Reveal( psk ) @ #r) ∧
+      ((∃ #e. RevEph( E ) @ #e) ∨ (∃ #e. RevEph( G ) @ #e))))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ C sid f psk E G #i #k.
+  (Uploaded( C, sid, succ('0'), f, psk, E, G ) @ #i) ∧ (K( f ) @ #k)
+ ∧
+  (∀ #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i)) ∧
+  (((∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥) ∨
+    ((∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥))))"
+*/
+simplify
+solve( (∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥)  ∥
+       ((∀ #e. (RevEph( E ) @ #e) ⇒ ⊥) ∧ (∀ #e. (RevEph( G ) @ #e) ⇒ ⊥)) )
+  case case_1
+  solve( Uploaded( C, sid, succ('0'), f, psk, E, G ) @ #i )
+    case Client_Finish_Write
+    solve( (∃ #j.
+             (KeysS( psk, 'g'^~ec, G, h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>),
+                     h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 's2c'>)
+              ) @ #j)
+            ∧
+             #j < #i)  ∥
+           (∃ #r. (Reveal( psk ) @ #r) ∧ #r < #i) )
+      case case_1
+      solve( Client1( $C, $S, 'WRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+        case Client_Request
+        solve( KeysS( ~psk, 'g'^~ec, G,
+                      h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'c2s'>),
+                      h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 's2c'>)
+               ) @ #j )
+          case Server_Reply_Bad
+          solve( !Op( 'WRQ' ) ▶₀ #j )
+            case Ops
+            solve( !Key( $C.1, $S.1, ~kid, ~psk ) ▶₁ #j )
+              case Provision
+              solve( !KU( ~file ) @ #vk )
+                case Client_Finish_Write
+                solve( !KU( ~psk ) @ #vk.23 )
+                  case Reveal_PSK
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        next
+          case Server_Reply_Ok
+          solve( !Op( 'WRQ' ) ▶₀ #j )
+            case Ops
+            solve( !Key( $C.1, $S.1, ~kid, ~psk ) ▶₁ #j )
+              case Provision
+              solve( !KU( ~file ) @ #vk )
+                case Client_Finish_Write
+                solve( !KU( ~psk ) @ #vk.23 )
+                  case Reveal_PSK
+                  by contradiction /* from formulas */
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    next
+      case case_2
+      by contradiction /* from formulas */
+    qed
+  next
+    case Client_Write_Next
+    solve( !KU( ~file ) @ #vk )
+      case Client_Write_Next
+      by solve( CWrite( $C, $S, psk, kcs, ksc, '0', E, G ) ▶₀ #i )
+    qed
+  qed
+next
+  case case_2
+  solve( Uploaded( C, sid, succ('0'), f, psk, E, G ) @ #i )
+    case Client_Finish_Write
+    solve( (∃ #j.
+             (KeysS( psk, 'g'^~ec, G, h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 'c2s'>),
+                     h(<psk, 'WRQ', kid, 'g'^~ec, G, z, 's2c'>)
+              ) @ #j)
+            ∧
+             #j < #i)  ∥
+           (∃ #r. (Reveal( psk ) @ #r) ∧ #r < #i) )
+      case case_1
+      solve( Client1( $C, $S, 'WRQ', kid, psk, ~ec, name, opts ) ▶₀ #i )
+        case Client_Request
+        solve( KeysS( ~psk, 'g'^~ec, G,
+                      h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 'c2s'>),
+                      h(<~psk, 'WRQ', ~kid, 'g'^~ec, G, z, 's2c'>)
+               ) @ #j )
+          case Server_Reply_Bad
+          solve( !Op( 'WRQ' ) ▶₀ #j )
+            case Ops
+            solve( !Key( $C.1, $S.1, ~kid, ~psk ) ▶₁ #j )
+              case Provision
+              solve( !KU( ~file ) @ #vk )
+                case Client_Finish_Write
+                solve( !KU( ~psk ) @ #vk.23 )
+                  case Reveal_PSK
+                  solve( !KU( 'g'^(~ec*~es) ) @ #vk.25 )
+                    case Client_Request
+                    solve( !KU( ~es ) @ #vk.27 )
+                      case Reveal_Eph
+                      by contradiction /* from formulas */
+                    qed
+                  next
+                    case Server_Reply_Bad
+                    solve( !KU( ~ec ) @ #vk.27 )
+                      case Reveal_Eph
+                      by contradiction /* from formulas */
+                    qed
+                  next
+                    case c_exp
+                    solve( !KU( ~ec ) @ #vk.29 )
+                      case Reveal_Eph
+                      by contradiction /* from formulas */
+                    qed
+                  qed
+                qed
+              qed
+            qed
+          qed
+        next
+          case Server_Reply_Ok
+          solve( !Op( 'WRQ' ) ▶₀ #j )
+            case Ops
+            solve( !Key( $C.1, $S.1, ~kid, ~psk ) ▶₁ #j )
+              case Provision
+              solve( !KU( ~file ) @ #vk )
+                case Client_Finish_Write
+                solve( !KU( ~psk ) @ #vk.23 )
+                  case Reveal_PSK
+                  solve( !KU( 'g'^(~ec*~es) ) @ #vk.25 )
+                    case Client_Request
+                    solve( !KU( ~es ) @ #vk.27 )
+                      case Reveal_Eph
+                      by contradiction /* from formulas */
+                    qed
+                  next
+                    case Server_Reply_Ok
+                    solve( !KU( ~ec ) @ #vk.27 )
+                      case Reveal_Eph
+                      by contradiction /* from formulas */
+                    qed
+                  next
+                    case c_exp
+                    solve( !KU( ~ec ) @ #vk.29 )
+                      case Reveal_Eph
+                      by contradiction /* from formulas */
+                    qed
+                  qed
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    next
+      case case_2
+      by contradiction /* from formulas */
+    qed
+  next
+    case Client_Write_Next
+    solve( !KU( ~file ) @ #vk )
+      case Client_Write_Next
+      by solve( CWrite( $C, $S, psk, kcs, ksc, '0', E, G ) ▶₀ #i )
+    qed
+  qed
+qed
+
+lemma request_secret_without_psk_leak:
+  all-traces
+  "∀ C op name psk #i #k.
+    ((ClientStart( C, op, name, psk ) @ #i) ∧ (K( name ) @ #k)) ⇒
+    (∃ #r. Reveal( psk ) @ #r)"
+/*
+guarded formula characterizing all counter-examples:
+"∃ C op name psk #i #k.
+  (ClientStart( C, op, name, psk ) @ #i) ∧ (K( name ) @ #k)
+ ∧
+  ∀ #r. (Reveal( psk ) @ #r) ⇒ ⊥"
+*/
+simplify
+solve( !Op( op ) ▶₀ #i )
+  case Ops_case_1
+  solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+    case Provision
+    solve( !KU( ~name ) @ #vk )
+      case Client_Request
+      solve( !KU( ~psk ) @ #vk.3 )
+        case Reveal_PSK
+        by contradiction /* from formulas */
+      qed
+    qed
+  qed
+next
+  case Ops_case_2
+  solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+    case Provision
+    solve( !KU( ~name ) @ #vk )
+      case Client_Request
+      solve( !KU( ~psk ) @ #vk.3 )
+        case Reveal_PSK
+        by contradiction /* from formulas */
+      qed
+    qed
+  qed
+qed
+
+lemma filename_forward_secrecy:
+  all-traces
+  "∀ C op name psk #i #k.
+    ((ClientStart( C, op, name, psk ) @ #i) ∧ (K( name ) @ #k)) ⇒
+    (∃ #r. (Reveal( psk ) @ #r) ∧ (#r < #i))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ C op name psk #i #k.
+  (ClientStart( C, op, name, psk ) @ #i) ∧ (K( name ) @ #k)
+ ∧
+  ∀ #r. (Reveal( psk ) @ #r) ⇒ ¬(#r < #i)"
+*/
+simplify
+solve( !Op( op ) ▶₀ #i )
+  case Ops_case_1
+  solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+    case Provision
+    solve( !KU( ~name ) @ #vk )
+      case Client_Request
+      solve( !KU( ~psk ) @ #vk.3 )
+        case Reveal_PSK
+        solve( !KU( ~kid ) @ #vk.7 )
+          case Client_Request_case_1
+          solve( !KU( 'g'^~ec ) @ #vk.9 )
+            case Client_Request
+            SOLVED // trace found
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma request_not_replayable:
+  all-traces
+  "∀ S op E n o #i #j.
+    ((ReqSeen( S, op, E, n, o ) @ #i) ∧ (ReqSeen( S, op, E, n, o ) @ #j)) ⇒
+    (#i = #j)"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S op E n o #i #j.
+  (ReqSeen( S, op, E, n, o ) @ #i) ∧ (ReqSeen( S, op, E, n, o ) @ #j)
+ ∧
+  ¬(#i = #j)"
+*/
+simplify
+solve( (#i < #j)  ∥ (#j < #i) )
+  case case_1
+  solve( ReqSeen( S, op, E, n, o ) @ #i )
+    case Server_Reply_Bad
+    solve( !Op( op ) ▶₀ #i )
+      case Ops_case_1
+      solve( !Key( $C, $S, kid, psk ) ▶₁ #i )
+        case Provision
+        solve( ReqSeen( $S, 'RRQ', E, n, o ) @ #j )
+          case Server_Reply_Bad
+          solve( !Op( 'RRQ' ) ▶₀ #j )
+            case Ops
+            solve( !Key( $C.1, $S, kid.1, psk.1 ) ▶₁ #j )
+              case Provision
+              solve( splitEqs(0) )
+                case split_case_2
+                solve( !KU( senc(<'p1', 'RRQ', ~kid, x^x.1, n, o>,
+                                 h(<~psk, 'RRQ', ~kid, x^x.1, 'k1'>))
+                       ) @ #vk.9 )
+                  case Client_Request
+                  solve( !KU( senc(<'p1', 'RRQ', ~kid.1, 'g'^~ec, ~name, ~opts>,
+                                   h(<~psk.1, 'RRQ', ~kid.1, 'g'^~ec, 'k1'>))
+                         ) @ #vk.11 )
+                    case Client_Request
+                    solve( !KU( ~kid ) @ #vk.5 )
+                      case Client_Request_case_1
+                      solve( !KU( 'g'^~ec ) @ #vk.6 )
+                        case Client_Request
+                        SOLVED // trace found
+                      qed
+                    qed
+                  qed
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+/* All wellformedness checks were successful. */
+
+/*
+Generated from:
+Tamarin version 1.12.0
+Maude version 3.5.1
+Git revision: 82780bbaf3328a45f624ddb41e51bf75425f851c (with uncommited changes), branch: master
+Compiled at: 2026-03-07 14:22:39.174278293 UTC
+*/
+
+end
+
+==============================================================================
+summary of summaries:
+
+analyzed: noisetftp-buggy-early-error.spthy
+
+  processing time: 188.74s
+  
+  executable_read (exists-trace): verified (29 steps)
+  executable_write (exists-trace): verified (26 steps)
+  executable_error (exists-trace): verified (10 steps)
+  keys_s2c_secret_server (all-traces): verified (240 steps)
+  keys_c2s_secret_server (all-traces): verified (240 steps)
+  keys_s2c_secret_client (all-traces): verified (44 steps)
+  keys_c2s_secret_client (all-traces): verified (44 steps)
+  keys_fresh_server (all-traces): verified (32 steps)
+  keys_fresh_client (all-traces): verified (24 steps)
+  client_keys_match (all-traces): verified (16 steps)
+  client_authenticates_server (all-traces): verified (54 steps)
+  server_authenticates_client_injective (all-traces): verified (234 steps)
+  error_only_after_proof (all-traces): falsified - found trace (8 steps)
+  data_sent_forward_secrecy (all-traces): verified (81 steps)
+  file_uploaded_forward_secrecy (all-traces): verified (48 steps)
+  request_secret_without_psk_leak (all-traces): verified (10 steps)
+  filename_forward_secrecy (all-traces): falsified - found trace (8 steps)
+  request_not_replayable (all-traces): falsified - found trace (14 steps)
+
+==============================================================================
