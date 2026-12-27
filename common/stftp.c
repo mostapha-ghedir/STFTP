@@ -23,9 +23,20 @@ void stftp_wipe(void *p, size_t n)
     crypto_wipe(p, n);
 }
 
+#ifdef STFTP_TEST
+void (*stftp_test_rng)(void *, size_t);
+#endif
+
 int stftp_random(void *buf, size_t len)
 {
     uint8_t *p = buf;
+
+#ifdef STFTP_TEST
+    if (stftp_test_rng) {
+        stftp_test_rng(buf, len);
+        return 0;
+    }
+#endif
 
     while (len) {
 #ifdef __linux__

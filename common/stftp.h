@@ -46,6 +46,7 @@ struct stftp_session {
 
 #ifdef STFTP_TEST
 extern unsigned long stftp_seals;   /* number of AEAD encryptions */
+extern void (*stftp_test_rng)(void *, size_t);  /* replaces the random source */
 #endif
 
 int stftp_random(void *, size_t);
