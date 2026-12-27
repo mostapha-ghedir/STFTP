@@ -65,5 +65,18 @@ check "a link inside the directory still works" 'grep -qs inside "$D/cli/got"'
 out=$(tftp put new sub/up)
 check "upload into a subdirectory works" 'grep -qs new "$D/root/sub/up"'
 
+# Independent Python client against the C server
+if python3 -c 'import cryptography' 2>/dev/null; then
+    out=$(cd "$ROOT/tests/stftp" && python3 interop.py "$PORT" "$D/a.key" "$D/root" 2>&1)
+    echo "$out" | grep -E '^(PASS|FAIL)'
+    check "Python client: interoperability and protocol abuse" 'grep -q "ALL INTEROP TESTS PASSED" <<<"$out"'
+    kill $SRV 2>/dev/null; SRV=
+    out=$(cd "$ROOT/tests/stftp" && python3 killtest.py "$ROOT/tftpd/tftpd" "$D" $((PORT + 20)) 2>&1)
+    echo "$out" | grep -E '^(PASS|FAIL|     left)'
+    check "server killed at every stage of an upload" 'grep -q "ALL KILL TESTS PASSED" <<<"$out"'
+else
+    echo "SKIP interop (python3 'cryptography' package missing)"
+fi
+
 [ $FAILED = 0 ] && echo "ALL SECURITY TESTS PASSED" || echo "SOME TESTS FAILED"
 exit $FAILED
