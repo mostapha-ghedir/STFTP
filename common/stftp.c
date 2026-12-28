@@ -259,6 +259,12 @@ size_t stftp_b64_encode(const uint8_t *in, size_t len, char *out)
     int bits = 0;
     size_t i, o = 0;
 
+    if (!out)
+        return 0;
+    if (!in && len) {
+        out[0] = '\0';
+        return 0;
+    }
     for (i = 0; i < len; i++) {
         acc = (acc << 8) | in[i];
         bits += 8;
@@ -279,6 +285,11 @@ int stftp_b64_decode(const char *in, uint8_t *out, size_t max, size_t *len)
     int bits = 0;
     size_t o = 0;
 
+    if (!len)
+        return -1;
+    *len = 0;
+    if (!in || (!out && max))
+        return -1;
     for (; *in; in++) {
         const char *p = strchr(b64, *in);
 
@@ -317,41 +328,87 @@ int stftp_client_request(struct stftp_hs *hs, const uint8_t kid[8],
                          const uint8_t psk[32], uint16_t opcode,
                          const uint8_t *p1, size_t p1len, char *value)
 {
-    uint8_t p[PROLOGUE_LEN], msg[9 + STFTP_MAX_P1 + 48], e[32];
+    uint8_t p[PROLOGUE_LEN], msg[9 + STFTP_MAX_P1 + 48], e[32] = { 0 };
+    int rv = -1;
 
-    if (p1len > STFTP_MAX_P1 || stftp_random(e, 32))
+    if (!hs || !kid || !psk || !value || (p1len && !p1) ||
+        p1len > STFTP_MAX_P1)
         return -1;
+    if (stftp_random(e, sizeof e))
+        goto out;
     prologue(p, opcode, kid);
     stftp_hs_init(hs, 1, psk, p, sizeof p);
     msg[0] = 1;
     memcpy(msg + 1, kid, 8);
-    stftp_hs_write(hs, e, p1, p1len, msg + 9);
-    crypto_wipe(e, 32);
+    if (stftp_hs_write(hs, e, p1, p1len, msg + 9) != p1len + 48)
+        goto out;
     stftp_b64_encode(msg, 9 + p1len + 48, value);
-    return 0;
+    rv = 0;
+out:
+    crypto_wipe(e, sizeof e);
+    return rv;
 }
 
 static void drop_cache(struct stftp_session *s)
 {
-    if (s->cache) {
-        /* The window is negotiated state, not the allocation size.  Use the
-         * size recorded when the cache was allocated: callers may change
-         * s->window between records or before stftp_end(). */
-        crypto_wipe(s->cache, s->cache_size);
-        free(s->cache);
-        s->cache = NULL;
+    unsigned int i;
+
+    for (i = 0; i < 2; i++) {
+        struct stftp_record_cache *c = &s->caches[i];
+
+        if (c->records) {
+            /* The window is negotiated state, not the allocation size.  Use
+             * the size recorded when this opcode's cache was allocated. */
+            crypto_wipe(c->records, c->bytes);
+            free(c->records);
+        }
+        memset(c, 0, sizeof *c);
     }
-    s->cache_size = 0;
-    s->cache_window = 0;
-    s->slot = s->stride = 0;
+}
+
+static void drop_replay(struct stftp_session *s)
+{
+    size_t entries = 2 * STFTP_MAX_WINDOW;
+
+    if (s->rx_tags) {
+        crypto_wipe(s->rx_tags, entries * sizeof *s->rx_tags);
+        free(s->rx_tags);
+    }
+    if (s->rx_lens) {
+        crypto_wipe(s->rx_lens, entries * sizeof *s->rx_lens);
+        free(s->rx_lens);
+    }
+    s->rx_tags = NULL;
+    s->rx_lens = NULL;
+}
+
+static int ensure_replay(struct stftp_session *s)
+{
+    size_t entries = 2 * STFTP_MAX_WINDOW;
+
+    if (s->rx_tags && s->rx_lens)
+        return 0;
+    if (s->rx_tags || s->rx_lens)
+        return -1;              /* inconsistent partially initialized state */
+    s->rx_tags = calloc(entries, sizeof *s->rx_tags);
+    s->rx_lens = calloc(entries, sizeof *s->rx_lens);
+    if (!s->rx_tags || !s->rx_lens) {
+        drop_replay(s);
+        return -1;
+    }
+    return 0;
 }
 
 static void start_session(struct stftp_session *s, const uint8_t tx[32],
                           const uint8_t rx[32])
 {
-    /* The buffer may already be reserved: leave it in place */
+    /* The receive buffer may already be reserved: leave it in place. */
     drop_cache(s);
-    s->tx_hi = s->rx_hi = s->tx_sealed = 0;
+    drop_replay(s);
+    memset(s->tx_windows, 0, sizeof s->tx_windows);
+    memset(s->rx_windows, 0, sizeof s->rx_windows);
+    s->rx_err = false;
+    s->rx_replay = false;
     s->err_len = 0;
     s->err_sealed = false;
     memcpy(s->ktx, tx, 32);
@@ -359,28 +416,79 @@ static void start_session(struct stftp_session *s, const uint8_t tx[32],
     s->active = true;
 }
 
+/* A logical P2 is a sequence of non-empty name/value pairs.  Padding has
+ * already been removed by the caller; in particular, a dangling name or an
+ * empty value must not be mistaken for a valid terminator. */
+static bool p2_valid(const uint8_t *p2, size_t len)
+{
+    size_t pos = 0;
+
+    if (!len)
+        return true;
+    while (pos < len) {
+        const uint8_t *nul = memchr(p2 + pos, 0, len - pos);
+
+        if (!nul || nul == p2 + pos)
+            return false;
+        pos = (size_t)(nul - p2) + 1;
+        if (pos == len)
+            return false;       /* option name without a value */
+        nul = memchr(p2 + pos, 0, len - pos);
+        if (!nul || nul == p2 + pos)
+            return false;       /* empty value */
+        pos = (size_t)(nul - p2) + 1;
+    }
+    return pos == len;
+}
+
 /* Works on a copy: an invalid OACK must not disturb the handshake */
 int stftp_client_finish(const struct stftp_hs *hs0, const char *value,
                         uint8_t *p2, size_t *p2len, struct stftp_session *s)
 {
-    uint8_t msg[STFTP_MAX_P2 + 48], i2r[32], r2i[32];
-    struct stftp_hs hs = *hs0;
-    size_t len, n;
+    uint8_t msg[STFTP_P2_PAD + 48], padded[STFTP_P2_PAD];
+    uint8_t i2r[32] = { 0 }, r2i[32] = { 0 };
+    struct stftp_hs hs;
+    size_t len = 0, n = 0;
     int rv = -1;
 
-    if (!stftp_b64_decode(value, msg, sizeof msg, &len) &&
-        !stftp_hs_read(&hs, msg, len, p2, p2len) && *p2len == STFTP_P2_PAD) {
-        /* Drop the padding: the logical P2 ends with the NUL after the last non-zero byte */
-        for (n = STFTP_P2_PAD; n && !p2[n - 1]; n--)
-            ;
-        *p2len = n ? n + 1 : 0;
-        stftp_hs_split(&hs, i2r, r2i);
-        start_session(s, i2r, r2i);
-        crypto_wipe(i2r, 32);
-        crypto_wipe(r2i, 32);
-        rv = 0;
+    if (p2len)
+        *p2len = 0;
+    if (!hs0 || !value || !p2 || !p2len || !s)
+        return -1;
+    memcpy(&hs, hs0, sizeof hs);
+
+    /* The wire format is exactly 128 decrypted bytes plus the Noise tag.
+     * Check the length before decrypting into the fixed-size local buffer. */
+    if (stftp_b64_decode(value, msg, sizeof msg, &len) ||
+        len != STFTP_P2_PAD + 48 ||
+        stftp_hs_read(&hs, msg, len, padded, &n) || n != STFTP_P2_PAD)
+        goto out;
+
+    /* Drop zero padding, but require the NUL following the last non-zero
+     * byte.  In particular, an all-nonzero 128-byte payload is not a P2 with
+     * an implicit terminator: accepting it would invent a 129th output byte. */
+    for (n = STFTP_P2_PAD; n && !padded[n - 1]; n--)
+        ;
+    if (n == STFTP_P2_PAD)
+        goto out;
+    if (n && padded[n] != 0)
+        goto out;
+    if (!p2_valid(padded, n ? n + 1 : 0))
+        goto out;
+    if (n) {
+        memcpy(p2, padded, n + 1);
+        *p2len = n + 1;
     }
+
+    stftp_hs_split(&hs, i2r, r2i);
+    start_session(s, i2r, r2i);
+    rv = 0;
+out:
     crypto_wipe(&hs, sizeof hs);
+    crypto_wipe(msg, sizeof msg);
+    crypto_wipe(padded, sizeof padded);
+    crypto_wipe(i2r, sizeof i2r);
+    crypto_wipe(r2i, sizeof r2i);
     return rv;
 }
 
@@ -391,8 +499,12 @@ stftp_server_request(struct stftp_hs *hs, const struct stftp_keytab *t,
 {
     uint8_t p[PROLOGUE_LEN], msg[9 + STFTP_MAX_P1 + 48];
     const struct stftp_key *k;
-    size_t len;
+    size_t len = 0;
 
+    if (p1len)
+        *p1len = 0;
+    if (!hs || !t || !value || !p1 || !p1len)
+        return NULL;
     if (stftp_b64_decode(value, msg, sizeof msg, &len) ||
         len < 9 + 48 || msg[0] != 1)
         return NULL;
@@ -406,35 +518,57 @@ stftp_server_request(struct stftp_hs *hs, const struct stftp_keytab *t,
     return k;
 }
 
+int stftp_server_prepare(struct stftp_hs *hs)
+{
+    uint8_t e[32] = { 0 };
+    int rv;
+
+    if (!hs || hs->initiator)
+        return -1;
+    if (stftp_random(e, sizeof e)) {
+        crypto_wipe(e, sizeof e);
+        return -1;
+    }
+    rv = stftp_hs_prepare(hs, e);
+    crypto_wipe(e, sizeof e);
+    return rv;
+}
+
 int stftp_server_reply(struct stftp_hs *hs, const uint8_t *p2, size_t p2len,
                        char *value, struct stftp_session *s)
 {
-    uint8_t msg[STFTP_P2_PAD + 48], e[32], i2r[32], r2i[32], zero[32] = { 0 };
-    uint8_t dh[32], padded[STFTP_P2_PAD] = { 0 };
+    uint8_t msg[STFTP_P2_PAD + 48], e[32] = { 0 };
+    uint8_t i2r[32] = { 0 }, r2i[32] = { 0 }, padded[STFTP_P2_PAD] = { 0 };
+    int prepared, rv = -1;
 
     /*
      * The answer always carries STFTP_P2_PAD bytes, so that its length does not
      * depend on the file or on the options granted. A non-empty P2 must end with
      * the terminator of a non-empty value, or the padding would be ambiguous.
      */
-    if (p2len > STFTP_P2_PAD ||
-        (p2len && (p2[p2len - 1] || (p2len > 1 && !p2[p2len - 2]))) ||
-        stftp_random(e, 32))
+    if (!hs || !s || !value || (p2len && !p2) || p2len > STFTP_P2_PAD ||
+        !p2_valid(p2, p2len))
         return -1;
-    memcpy(padded, p2, p2len);
-    crypto_x25519(dh, e, hs->re);
-    if (!crypto_verify32(dh, zero))
-        return -1;              /* low-order client key */
-    crypto_wipe(dh, 32);
-    stftp_hs_write(hs, e, padded, STFTP_P2_PAD, msg);
-    stftp_b64_encode(msg, STFTP_P2_PAD + 48, value);
+    prepared = hs->msg2_prepared;
+    if (!prepared && stftp_random(e, sizeof e))
+        goto out;
+    if (p2len)
+        memcpy(padded, p2, p2len);
+    if (stftp_hs_write(hs, prepared ? NULL : e, padded, STFTP_P2_PAD, msg) !=
+        (size_t)sizeof msg)
+        goto out;
+    stftp_b64_encode(msg, sizeof msg, value);
     stftp_hs_split(hs, i2r, r2i);
     start_session(s, r2i, i2r);
-    crypto_wipe(e, 32);
-    crypto_wipe(i2r, 32);
-    crypto_wipe(r2i, 32);
     crypto_wipe(hs, sizeof *hs);
-    return 0;
+    rv = 0;
+out:
+    crypto_wipe(e, sizeof e);
+    crypto_wipe(msg, sizeof msg);
+    crypto_wipe(padded, sizeof padded);
+    crypto_wipe(i2r, sizeof i2r);
+    crypto_wipe(r2i, sizeof r2i);
+    return rv;
 }
 
 /* --- record layer --- */
@@ -464,34 +598,77 @@ static void record_nonce(uint8_t nonce[12], uint16_t op, uint64_t seq)
         nonce[4 + i] = n >> (8 * i);
 }
 
+/* Pointer ordering is only defined within one object.  Compare addresses as
+ * integers and use subtraction so the range checks cannot overflow. */
+static bool ranges_overlap(const void *a, size_t an, const void *b, size_t bn)
+{
+    uintptr_t ap = (uintptr_t)a, bp = (uintptr_t)b;
+
+    if (ap < bp)
+        return (uintmax_t)(bp - ap) < (uintmax_t)an;
+    return (uintmax_t)(ap - bp) < (uintmax_t)bn;
+}
+
 #ifdef STFTP_TEST
 unsigned long stftp_seals;
 #endif
 
 /*
- * The nonce derives from the block number on the wire, so it must never be
- * given to the AEAD twice.  Sequences up to 63 behind the highest one are
- * tracked; anything older counts as used.
+ * The nonce derives from the opcode and block number on the wire, so it must
+ * never be given to the AEAD twice.  Sequences up to 63 behind the highest
+ * one are tracked; anything older counts as used.  DATA and ACK have separate
+ * nonce spaces even when their block numbers are equal.
  */
-static bool seq_unused(const struct stftp_session *s, uint64_t seq)
+static bool seq_unused_op(const struct stftp_session *s, uint64_t seq,
+                          uint16_t op)
 {
+    const struct stftp_seq_window *w = &s->tx_windows[op == OP_ACK];
     uint64_t back;
 
-    if (seq > s->tx_hi)
+    if (seq > w->hi)
         return true;
-    back = s->tx_hi - seq;
-    return back < 64 && !(s->tx_sealed >> back & 1);
+    back = w->hi - seq;
+    return back < STFTP_MAX_WINDOW && !(w->used >> back & 1);
 }
 
-static void seq_mark(struct stftp_session *s, uint64_t seq)
+static void seq_mark_op(struct stftp_session *s, uint64_t seq, uint16_t op)
 {
-    if (seq > s->tx_hi) {
-        uint64_t ahead = seq - s->tx_hi;
+    struct stftp_seq_window *w = &s->tx_windows[op == OP_ACK];
 
-        s->tx_sealed = ahead < 64 ? s->tx_sealed << ahead : 0;
-        s->tx_hi = seq;
+    if (seq > w->hi) {
+        uint64_t ahead = seq - w->hi;
+
+        w->used = ahead < STFTP_MAX_WINDOW ? w->used << ahead : 0;
+        w->hi = seq;
     }
-    s->tx_sealed |= (uint64_t)1 << (s->tx_hi - seq);
+    w->used |= (uint64_t)1 << (w->hi - seq);
+}
+
+/* Only a successfully authenticated record is marked on the receive side. */
+static bool seq_open_unused_op(const struct stftp_session *s, uint64_t seq,
+                               uint16_t op)
+{
+    const struct stftp_seq_window *w = &s->rx_windows[op == OP_ACK];
+    uint64_t back;
+
+    if (seq > w->hi)
+        return true;
+    back = w->hi - seq;
+    return back < STFTP_MAX_WINDOW && !(w->used >> back & 1);
+}
+
+static void seq_open_mark_op(struct stftp_session *s, uint64_t seq,
+                             uint16_t op)
+{
+    struct stftp_seq_window *w = &s->rx_windows[op == OP_ACK];
+
+    if (seq > w->hi) {
+        uint64_t ahead = seq - w->hi;
+
+        w->used = ahead < STFTP_MAX_WINDOW ? w->used << ahead : 0;
+        w->hi = seq;
+    }
+    w->used |= (uint64_t)1 << (w->hi - seq);
 }
 
 int stftp_seal(struct stftp_session *s, const void *pkt, int len,
@@ -507,12 +684,17 @@ int stftp_seal(struct stftp_session *s, const void *pkt, int len,
         outsize < STFTP_TAG || len > INT_MAX - STFTP_TAG ||
         len + STFTP_TAG > outsize)
         return -1;
+    if (o != in &&
+        ranges_overlap(in, (size_t)len, o, (size_t)len + STFTP_TAG))
+        return -1;              /* only disjoint or exact in-place buffers */
     op = (in[0] << 8) | in[1];
     if (op == OP_DATA || op == OP_ACK) {
-        if (seq_recover(s->tx_hi, (in[2] << 8) | in[3], &seq) ||
-            !seq_unused(s, seq))
+        if ((op == OP_ACK && len != 4) ||
+            seq_recover(s->tx_windows[op == OP_ACK].hi,
+                        (in[2] << 8) | in[3], &seq) ||
+            !seq_unused_op(s, seq, op))
             return -1;
-        seq_mark(s, seq);
+        seq_mark_op(s, seq, op);
     } else if (op != OP_ERROR || s->err_len || s->err_sealed) {
         return -1;              /* one ERROR per session: its nonce (type, 0) is fixed */
     }
@@ -533,35 +715,82 @@ int stftp_open(struct stftp_session *s, const void *pkt, int len,
                void *out, int outsize)
 {
     const uint8_t *in = pkt;
-    uint8_t *o = out, nonce[12];
+    uint8_t *o = out, nonce[12], tag[STFTP_TAG], header[4];
     crypto_aead_ctx ctx;
     uint64_t seq = 0;
     uint16_t op;
     int plen, rv;
+    bool duplicate = false;
 
-    if (!s || !s->active || !pkt || !out || len < 4 + STFTP_TAG ||
-        outsize < 0)
+    if (!s)
+        return -1;
+    s->rx_replay = false;
+    if (!s->active || !pkt || !out || len < 4 + STFTP_TAG || outsize < 0)
         return -1;
     plen = len - STFTP_TAG;
-    if (plen > outsize)
+    if (plen > outsize || plen > UINT16_MAX)
         return -1;
+    if (o != in && ranges_overlap(in, (size_t)len, o, (size_t)plen))
+        return -1;              /* only disjoint or exact in-place buffers */
+    /* Preserve the authenticated header and tag for exact in-place use. */
+    memcpy(tag, in + plen, STFTP_TAG);
+    memcpy(header, in, sizeof header);
     op = (in[0] << 8) | in[1];
     if (op == OP_DATA || op == OP_ACK) {
-        if (seq_recover(s->rx_hi, (in[2] << 8) | in[3], &seq))
+        const struct stftp_seq_window *w = &s->rx_windows[op == OP_ACK];
+
+        if (seq_recover(w->hi, (in[2] << 8) | in[3], &seq))
             return -1;
-    } else if (op != OP_ERROR) {
+        if (!seq_open_unused_op(s, seq, op)) {
+            /* Records outside the 64-entry window are not retransmissions
+             * we can safely recover.  Inside it, authenticate first so a
+             * damaged copy cannot be mistaken for a genuine retransmission. */
+            if (seq <= w->hi && w->hi - seq >= STFTP_MAX_WINDOW)
+                return -1;
+            duplicate = true;
+        }
+    } else if (op != OP_ERROR || s->rx_err) {
         return -1;
     }
+    if ((op == OP_DATA || op == OP_ACK) && ensure_replay(s))
+        return -1;
     record_nonce(nonce, op, seq);
     crypto_aead_init_ietf(&ctx, s->krx, nonce);
     rv = crypto_aead_read(&ctx, o + 4, in + plen, in, 4, in + 4, plen - 4);
     crypto_wipe(&ctx, sizeof ctx);
     if (rv)
         return -1;
+    /* TFTP ACK has no payload.  Do not let an authenticated oversized or
+     * extended ACK become a valid control packet after buffer truncation. */
+    if (op == OP_ACK && plen != 4)
+        return -1;
     if (o != in)
-        memcpy(o, in, 4);
-    if (seq > s->rx_hi)
-        s->rx_hi = seq;
+        memcpy(o, header, sizeof header);
+    if (op == OP_ERROR) {
+        s->rx_err = true;
+        return plen;
+    }
+    {
+        size_t space = op == OP_ACK ? STFTP_MAX_WINDOW : 0;
+        uint8_t (*tags)[STFTP_TAG] = s->rx_tags + space;
+        uint16_t *lens = s->rx_lens + space;
+        size_t slot = (size_t)(seq % STFTP_MAX_WINDOW);
+
+        if (duplicate) {
+            /* A used nonce may only be reopened for the identical record.
+             * The tag and plaintext length identify it without retaining
+             * another full block buffer.  The plaintext is left in out for
+             * stftp_deliver() to pass to the TFTP retransmission machinery. */
+            if (lens[slot] != (uint16_t)plen ||
+                crypto_verify16(tags[slot], tag))
+                return -1;
+            s->rx_replay = true;
+            return -1;
+        }
+        seq_open_mark_op(s, seq, op);
+        memcpy(tags[slot], tag, STFTP_TAG);
+        lens[slot] = (uint16_t)plen;
+    }
     return plen;
 }
 
@@ -580,7 +809,8 @@ struct record {
 const uint8_t *stftp_sealed_record(struct stftp_session *s,
                                    const uint8_t *pkt, int len, int *n)
 {
-    unsigned int window;
+    unsigned int window, i, wi;
+    struct stftp_record_cache *c;
     struct record *r;
     uint64_t seq;
 
@@ -590,11 +820,19 @@ const uint8_t *stftp_sealed_record(struct stftp_session *s,
     window = s->window ? s->window : 1;
     if (window > STFTP_MAX_WINDOW || pkt[0] != 0 ||
         (pkt[1] != OP_DATA && pkt[1] != OP_ACK) ||
-        (s->cache && (!s->cache_window || window != s->cache_window)))
-        return NULL;          /* a cache layout cannot change mid-session */
-    if (seq_recover(s->tx_hi, (pkt[2] << 8) | pkt[3], &seq))
+        (pkt[1] == OP_ACK && len != 4))
         return NULL;
-    if (!s->cache) {
+    wi = pkt[1] == OP_ACK ? STFTP_WINDOW_ACK : STFTP_WINDOW_DATA;
+    /* A negotiated window cannot change after either opcode cache exists. */
+    for (i = 0; i < 2; i++) {
+        if (s->caches[i].records &&
+            (!s->caches[i].entries || window != s->caches[i].entries))
+            return NULL;
+    }
+    c = &s->caches[wi];
+    if (seq_recover(s->tx_windows[wi].hi, (pkt[2] << 8) | pkt[3], &seq))
+        return NULL;
+    if (!c->records) {
         size_t stride, bytes;
 
         if ((size_t)len > SIZE_MAX - sizeof *r - STFTP_TAG - 7)
@@ -604,20 +842,26 @@ const uint8_t *stftp_sealed_record(struct stftp_session *s,
             stride > SIZE_MAX / window)
             return NULL;
         bytes = window * stride;
-        s->cache = calloc(window, stride);
-        if (!s->cache)
+        c->records = calloc(window, stride);
+        if (!c->records)
             return NULL;
-        s->cache_size = bytes;
-        s->cache_window = window;
-        s->stride = stride;
-        s->slot = stride - sizeof *r;
+        c->bytes = bytes;
+        c->entries = window;
+        c->stride = stride;
+        c->slot = stride - sizeof *r;
     }
-    r = (struct record *)(s->cache + (seq % s->cache_window) * s->stride);
-    if (!r->len || r->seq != seq || r->data[1] != pkt[1]) {
+    r = (struct record *)(c->records + (seq % c->entries) * c->stride);
+    if (!r->len || r->seq != seq) {
         int sealed;
 
-        r->len = 0;
-        sealed = stftp_seal(s, pkt, len, r->data, (int)s->slot);
+        /* Check every condition which can make stftp_seal() fail before
+         * touching the old slot.  stftp_seal() writes its output only after
+         * those checks, so a refusal leaves the cached retransmission intact. */
+        if (c->slot > (size_t)INT_MAX || c->slot < STFTP_TAG ||
+            (size_t)len > c->slot - STFTP_TAG ||
+            !seq_unused_op(s, seq, pkt[1]))
+            return NULL;
+        sealed = stftp_seal(s, pkt, len, r->data, (int)c->slot);
         if (sealed < 0)
             return NULL;
         r->seq = seq;
@@ -678,12 +922,20 @@ int stftp_reserve(struct stftp_session *s, size_t blksize)
     if (!s)
         return -1;
     window = s->window ? s->window : 1;
-    if (window > STFTP_MAX_WINDOW ||
-        (s->cache && (!s->cache_window || window != s->cache_window)) ||
-        (s->cap && !s->rx) || (!s->cap && s->rx))
+    if (window > STFTP_MAX_WINDOW || (s->cap && !s->rx) ||
+        (!s->cap && s->rx))
         return -1;
+    {
+        unsigned int i;
+
+        for (i = 0; i < 2; i++) {
+            if (s->caches[i].records &&
+                (!s->caches[i].entries || window != s->caches[i].entries))
+                return -1;
+        }
+    }
     base = blksize > MIN_BLOCK ? blksize : MIN_BLOCK;
-    if (base > SIZE_MAX - (4 + STFTP_TAG))
+    if (base > (size_t)INT_MAX - (4 + STFTP_TAG))
         return -1;
     cap = base + 4 + STFTP_TAG;
     if (cap <= s->cap)
@@ -705,6 +957,7 @@ void stftp_end(struct stftp_session *s)
     if (!s)
         return;
     drop_cache(s);
+    drop_replay(s);
     if (s->rx) {
         if (s->cap)
             crypto_wipe(s->rx, s->cap);
@@ -718,15 +971,32 @@ int stftp_deliver(struct stftp_session *s, int len, void *out, int outsize)
 {
     int n;
 
-    if (!s || !out || outsize < 0 || !s->rx || len < 0 ||
-        (size_t)len > s->cap)
+    if (!s)
+        return -1;
+    s->rx_replay = false;
+    /* Every delivered record has a four-byte TFTP header.  Reject shorter
+     * destinations before authentication: besides avoiding a partial
+     * header, this keeps a zero/short buffer from consuming a nonce.  An
+     * oversized DATA record with at least a header is still authenticated
+     * and reported by its original length so tftp-xfer can reject it. */
+    if (outsize < 4 || !out || !s->rx || len < 0 ||
+        s->cap > (size_t)INT_MAX || (size_t)len > s->cap)
         return -1;
     n = stftp_open(s, s->rx, len, s->rx, s->cap);
-    if (n < 0)
-        return -1;
+    if (n < 0) {
+        /* stftp_open() still rejects a repeated nonce as a new record, but
+         * an identical authenticated retransmission must reach the TFTP
+         * engine: it is what drives duplicate-data ACKs and out-of-order
+         * recovery after a lost packet or ACK. */
+        if (!s->rx_replay)
+            return -1;
+        n = len - STFTP_TAG;
+    }
     if (n < outsize)
         outsize = n;
-    memcpy(out, s->rx, outsize);
-    /* Report oversized DATA as such; never overstate control packets */
+    if (outsize)
+        memmove(out, s->rx, (size_t)outsize);
+    /* Report oversized DATA as such; ACK is exactly four bytes and ERROR is
+     * only displayed through its bounded formatter. */
     return (s->rx[1] == OP_DATA && !s->rx[0]) ? n : outsize;
 }

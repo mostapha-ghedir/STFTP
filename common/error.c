@@ -7,6 +7,7 @@
  */
 
 #include "config.h"
+#include <limits.h>
 #include "tftpsubs.h"
 
 const char * const packet_types[PTYPE_CNT] = {
@@ -35,9 +36,13 @@ const char *error_msg(int err)
 {
     const char *msg;
 
-    if (err < 0) {
+    if (err == INT_MIN) {
+        msg = "unknown error";
+    } else if (err < 0) {
         int xerr = errno;       /* In case strerror() mucks with errno */
         msg = strerror(-err);
+        if (!msg)
+            msg = "unknown error";
         errno = xerr;
     } else if (err < ETYPE_CNT) {
         msg = errmsgs[err];
@@ -50,17 +55,17 @@ const char *error_msg(int err)
 
 char *errpkt_to_string(const struct tftphdr *tp, int n)
 {
-    const char *p, *ep;
+    const char *p, *ep, *ellipsis;
     char *msg;
-    uint16_t opcode = ntohs(tp->th_opcode);
-    uint16_t nerr;
+    uint16_t opcode, nerr;
 
-    if (n < 2)
+    if (!tp || n < 2)
         return xstrdup("packet too short");
+    opcode = ntohs(tp->th_opcode);
 
     if (opcode != ERROR) {
         if (opcode >= PTYPE_CNT)
-            xasprintf(&msg, "invalid packet type %u", opcode);
+            xasprintf(&msg, "invalid packet type %u", (unsigned int)opcode);
         else
             xasprintf(&msg, "unexpected %s packet", packet_type(opcode));
         return msg;
@@ -80,24 +85,24 @@ char *errpkt_to_string(const struct tftphdr *tp, int n)
         p++;
     }
 
-    /*
-     * Emit an ellipsis if the message was truncated somehow (the string
-     * should be null-terminated in the last position in the packet)
-     */
-    ep = (p != ep-1 || *p) ? "..." : "";
+    /* Emit an ellipsis if the message was truncated somehow.  An empty ERROR
+     * has no message to truncate; otherwise the final packet byte must be
+     * the terminating NUL to omit it. */
+    ellipsis = (ep == tp->th_msg || (p == ep - 1 && !*p)) ? "" : "...";
     n = p - tp->th_msg;
     if (n) {
         p = tp->th_msg;
     } else {
         static const char no_msg[] = "(no message)";
         p = no_msg;
-        n = sizeof no_msg;
+        n = sizeof no_msg - 1;
     }
 
     if (nerr >= ETYPE_CNT)
-        xasprintf(&msg, "unknown error %u: %*s%s", nerr, n, p, ep);
+        xasprintf(&msg, "unknown error %u: %.*s%s", (unsigned int)nerr,
+                  n, p, ellipsis);
     else
-        xasprintf(&msg, "%s: %*s%s", errmsgs[nerr], n, p, ep);
+        xasprintf(&msg, "%s: %.*s%s", errmsgs[nerr], n, p, ellipsis);
 
     return msg;
 }

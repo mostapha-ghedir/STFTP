@@ -75,6 +75,9 @@ static char *unlink_info;
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
 #endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
 
 /* Default daemon wait timeout when not running standalone */
 #define DEFAULT_WAITTIME	(900 * USEC_PER_SEC);
@@ -1532,8 +1535,12 @@ noreturn static void tftp(struct tftphdr *tp, int size)
         }
     }
 
-    if (!pf) {
-        nak(EBADOP, "missing mode");
+    /* The request is filename 0 mode 0 (name 0 value 0)*.  In
+     * particular, a dangling option name or an extra empty field is not
+     * a valid request; silently ignoring it would make the parser
+     * disagree with the authenticated P1 boundary. */
+    if (!pf || (argn & 1) || cp != end) {
+        nak(EBADOP, "invalid request");
         exit(0);
     }
 
@@ -1718,8 +1725,8 @@ static void parse_option(const char *opt, const char *val, size_t vlen)
     struct daemon_protocol_option *po;
 
     /* Global option-parsing variables initialization */
-    if (!*opt || !vlen)
-        return;
+    if (!*opt || !vlen || vlen >= (size_t)UINT16_MAX)
+        return;                 /* dsize includes the terminating NUL */
 
     ARRAY_FOREACH(po, protocol_options) {
         if (ascii_strcaseeq(po->name, opt)) {
@@ -1875,8 +1882,14 @@ static void negotiate_tsize(void)
         }
         break;
     case TSIZE_WRITE:
-        /* WRQ: echo back the tsize specified. */
-        tsize.size = ts->uint;
+        /* WRQ: echo back the tsize specified.  The upload-limit check
+         * normally proves this already; keep the conversion safe for every
+         * caller and for off_t types narrower than uintmax_t. */
+        if (ts->uint > (uintmax_t)OFF_T_MAX) {
+            ts->flags &= ~POF_ACK;
+            break;
+        }
+        tsize.size = (off_t)ts->uint;
         ts->flags |= POF_ACK;
         break;
     default:
@@ -1986,7 +1999,8 @@ static size_t build_oack(struct tftphdr **tpp)
              * still sends an OACK: that would reveal file existence before
              * the client proves the session keys.  Refuse options which do
              * not fit and keep every secure OACK at the fixed wire length. */
-            if (sec_required && need > STFTP_P2_PAD - p2size) {
+            if (sec_required &&
+                (p2size > STFTP_P2_PAD || need > STFTP_P2_PAD - p2size)) {
                 po->flags &= ~POF_ACK;
                 xdelete(po->str);
                 po->dsize = 0;
@@ -2021,19 +2035,107 @@ static size_t build_oack(struct tftphdr **tpp)
     return p - (char *)tp;
 }
 
+#ifdef HAVE_STFTP
+/* Size of an option as it will appear in the logical OACK. */
+static size_t option_encoded_size(const struct daemon_protocol_option *po)
+{
+    if (po->otype == POT_UINT) {
+        char value[32];
+        int len = snprintf(value, sizeof value, "%"PRIuMAX, po->uint);
+
+        if (len < 0 || (size_t)len >= sizeof value)
+            return (size_t)-1;
+        return (size_t)po->nsize + (size_t)len + 1;
+    }
+    return (size_t)po->nsize + po->dsize;
+}
+#endif
+
 static size_t negotiate_options(struct tftphdr **tpp)
 {
+    struct saved_option {
+        uint16_t flags;
+        uintmax_t uint;
+    } saved[PO_NUM_OPTS];
+    bool excluded[PO_NUM_OPTS] = { false };
+    uintmax_t saved_timeout = timeout;
+    uintmax_t saved_rexmtval = rexmtval;
+    uintmax_t saved_maxtimeout = maxtimeout;
+    unsigned int saved_windowsize = windowsize;
+    unsigned int saved_segsize = segsize;
+    enum tsize_mode saved_tsize_mode = tsize.mode;
+    off_t saved_tsize_size = tsize.size;
+    uint16_t saved_rollover_val = rollover_val;
+    unsigned int i;
+
     if (dopt.reject_all_options) {
         *tpp = NULL;
         return 0;
     }
 
-    negotiate_blksize();
-    negotiate_windowsize();
-    negotiate_tsize();
-    negotiate_timeout();
-    negotiate_rollover();
-    negotiate_cookie();
+    for (i = 0; i < PO_NUM_OPTS; i++) {
+        saved[i].flags = protocol_options[i].flags;
+        saved[i].uint = protocol_options[i].uint;
+    }
+
+    for (;;) {
+#ifdef HAVE_STFTP
+        bool changed = false;
+#endif
+
+        /* A secure OACK has a fixed 128-byte logical P2.  If an option
+         * does not fit, exclude it and negotiate again: the globals used
+         * by the transfer must describe the options actually sent, not
+         * options which build_oack() later had to drop. */
+        for (i = 0; i < PO_NUM_OPTS; i++) {
+            struct daemon_protocol_option *po = &protocol_options[i];
+
+            po->flags = saved[i].flags & ~POF_ACK;
+            po->uint = saved[i].uint;
+            if (excluded[i])
+                po->flags |= POF_REFUSE;
+        }
+        timeout = saved_timeout;
+        rexmtval = saved_rexmtval;
+        maxtimeout = saved_maxtimeout;
+        windowsize = saved_windowsize;
+        segsize = saved_segsize;
+        tsize.mode = saved_tsize_mode;
+        tsize.size = saved_tsize_size;
+        rollover_val = saved_rollover_val;
+
+        negotiate_blksize();
+        negotiate_windowsize();
+        negotiate_tsize();
+        negotiate_timeout();
+        negotiate_rollover();
+        negotiate_cookie();
+
+#ifdef HAVE_STFTP
+        if (sec_required) {
+            size_t remaining = STFTP_P2_PAD;
+
+            for (i = 0; i < PO_NUM_OPTS; i++) {
+                const struct daemon_protocol_option *po = &protocol_options[i];
+                size_t need;
+
+                if (!opt_granted(po))
+                    continue;
+                need = option_encoded_size(po);
+                if (need == (size_t)-1 || need > remaining) {
+                    excluded[i] = true;
+                    changed = true;
+                } else {
+                    remaining -= need;
+                }
+            }
+            if (!changed)
+                break;
+            continue;
+        }
+#endif
+        break;
+    }
 
     return build_oack(tpp);
 }
@@ -2274,6 +2376,7 @@ static int validate_access(const char *filename, int mode,
     const char * const **dirp;
     char stdio_mode[3];
     bool unlinkable;
+    bool defer_lock = false;
 
     tsize.mode = TSIZE_NAK;
     *errmsg = NULL;
@@ -2307,6 +2410,10 @@ static int validate_access(const char *filename, int mode,
      * set.
      */
     omode = pf->f_convert ? O_TEXT : O_BINARY;
+    /* A FIFO or device must never make open(2) wait for another process.
+     * Regular files ignore O_NONBLOCK; fstat() below rejects every other
+     * file type before any lock, truncation, or stdio operation. */
+    omode |= O_NONBLOCK;
     if (is_read) {
         omode |= O_RDONLY;
         unlinkable = false;
@@ -2384,7 +2491,9 @@ static int validate_access(const char *filename, int mode,
         fd = open(filename, omode, 0666);
     }
 #endif
+#if defined(HAVE_STFTP) || WITH_JAIL
 open_failed:
+#endif
     if (fd < 0)
         fd = -errno;
     xfree(fnbuf);
@@ -2393,12 +2502,39 @@ open_failed:
         return fd;
     }
 
-    if (fstat(fd, &stbuf) < 0)
-        exit(EX_OSERR);         /* This shouldn't happen */
+    if (fstat(fd, &stbuf) < 0) {
+        int error = errno;
 
-    /* A duplicate RRQ or (worse!) WRQ packet could really cause havoc... */
-    if (lock_file(fd, !is_read))
+        close(fd);
+        xdelete(unlink_info);
+        return -error;
+    }
+    if (!S_ISREG(stbuf.st_mode)) {
+        close(fd);
+        xdelete(unlink_info);
+        *errmsg = "Only regular files are supported";
+        return EACCESS;
+    }
+
+    /* A duplicate RRQ or (worse!) WRQ packet could really cause havoc...
+     * Secure reads defer their lock until the client's first ACK has been
+     * authenticated, so lock state is not a pre-proof oracle or side effect. */
+#ifdef HAVE_STFTP
+    defer_lock = sec_required && is_read;
+#endif
+    if (!defer_lock && lock_file(fd, !is_read)) {
+#ifdef HAVE_STFTP
+        if (sec_required) {
+            /* Do not turn lock state into a pre-authentication oracle.
+             * Report it through the same deferred ERROR path as other
+             * secure file-open failures. */
+            close(fd);
+            xdelete(unlink_info);
+            return -EBUSY;
+        }
+#endif
 	exit(0);                /* Assume a transfer is already underway */
+    }
 
     if (is_read) {
         if (!dopt.unixperms && (stbuf.st_mode & (S_IREAD >> 6)) == 0) {
@@ -2492,8 +2628,17 @@ static void tftp_sendfile(const struct formats *pf, struct tftphdr *oap,
 
     xfree(oap);
 #ifdef HAVE_STFTP
-    if (sec.active)
+    if (sec.active) {
+        /* ACK 0 has authenticated the client.  Take the read lock only now,
+         * before any file data is sent; a failure is an encrypted ERROR. */
+        if (lock_file(fileno(file), false)) {
+            int error = errno;
+
+            nak(-error, NULL);
+            goto out;
+        }
         sec_proven();
+    }
 #endif
 
     io = tftp_io_reader_start(file, pf->f_convert, windowsize,
@@ -2831,6 +2976,13 @@ static void sec_accept(void)
         exit(0);                /* evicted by a newer request */
 
     atexit(sec_cleanup);
+    /* Validate the peer's X25519 key in the worker, before any file open.
+     * This is after the per-kid slot limit and reuses the msg2 DH later. */
+    if (stftp_server_prepare(&sec_hs)) {
+        stftp_wipe(&sec_hs, sizeof sec_hs);
+        stftp_wipe(sec_p1, sizeof sec_p1);
+        exit(0);
+    }
     sec_dev = *k;
     sec_dev.dir = xstrdup(k->dir);
     stftp_free_keys(&sec_keys);

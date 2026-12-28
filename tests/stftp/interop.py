@@ -80,6 +80,38 @@ s.send(ACK, 0)
 r = s.recv(1)
 check("RRQ missing file: encrypted ERROR record", r is not None and r[0] == ERROR and b"\0" in r[2])
 
+# --- special files must not block the server before the proof ---
+fifo = os.path.join(root, "interop-fifo")
+if not os.path.exists(fifo):
+    os.mkfifo(fifo)
+s = S(1, "interop-fifo")
+s.send(ACK, 0)
+r = s.recv(1)
+check("RRQ FIFO: rejected after proof without blocking", r is not None and r[0] == ERROR)
+s = S(2, "interop-fifo")
+s.send(DATA, 1, b"bad")
+r = s.recv(1)
+check("WRQ FIFO: rejected after proof without blocking", r is not None and r[0] == ERROR)
+
+# --- malformed authenticated P1 fields are rejected after the proof ---
+for label, op, bad_opts in (
+    ("dangling option name", 1, b"foo\0"),
+    ("trailing empty field", 1, b"\0"),
+    ("dangling option after a pair", 2, b"foo\0bar\0baz\0"),
+):
+    name = "interop-down" if op == 1 else "interop-malformed"
+    s = Session(port, KID, PSK, op, name, opts=bad_opts, timeout=3)
+    if op == 1:
+        s.send(ACK, 0)
+    else:
+        s.send(DATA, 1, b"bad")
+    r = s.recv(0 if op == 1 else 1)
+    check("malformed P1 (%s): encrypted ERROR" % label,
+          r is not None and r[0] == ERROR)
+    if op == 2:
+        check("malformed P1 does not create an upload",
+              not os.path.exists(os.path.join(root, name)))
+
 # --- damaged records are ignored, the genuine one still works ---
 s = S(1, "interop-down")
 bad = bytearray(protect(s.kcs, ACK, 0)); bad[-1] ^= 1

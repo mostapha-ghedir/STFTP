@@ -213,28 +213,43 @@ static void sec_report_failure(const char *name)
 static int sec_open_oack(struct tftphdr *tp, int n, int size,
                          const union sock_addr *from)
 {
-    const char *cp = (const char *)&tp->th_stuff;
-    const char *end = (const char *)tp + n;
+    const char *cp, *end;
     uint8_t p2[STFTP_MAX_P2];
     size_t p2len;
+    struct stftp_session next = { 0 };
 
+    if (!tp || !from || n < 0 || size < 0 || n > size)
+        return -1;
+    cp = (const char *)&tp->th_stuff;
+    end = (const char *)tp + n;
     sec_note_error(tp, n);
-    if (n < 2 + (int)sizeof "stftp" + 1 || ntohs(tp->th_opcode) != OACK ||
-        end[-1] || memcmp(cp, "stftp", sizeof "stftp"))
+    if (size < 2 || n < 2 + (int)sizeof "stftp" + 1 ||
+        ntohs(tp->th_opcode) != OACK || end[-1] ||
+        memcmp(cp, "stftp", sizeof "stftp") || sec.s.active)
         return -1;
     cp += sizeof "stftp";
     if (cp + strlen(cp) + 1 != end ||
-        stftp_client_finish(&sec.hs, cp, p2, &p2len, &sec.s) ||
-        p2len + 2 > (size_t)size)
+        stftp_client_finish(&sec.hs, cp, p2, &p2len, &next) ||
+        p2len > (size_t)(size - 2)) {
+        /* A valid handshake must not become active just because its plain
+         * OACK does not fit the receive buffer.  Keep both old states intact
+         * so a retransmission can be tried with a sufficiently large buffer. */
+        stftp_end(&next);
         return -1;
-    stftp_wipe(&sec.hs, sizeof sec.hs);
-    memcpy(tp->th_stuff, p2, p2len);
+    }
 
-    /* Now lock on to this transfer ID */
+    /* Now lock on to this transfer ID, before committing the new session. */
     peer.addr = *from;
-    if (!connect(peer.sock, &from->sa, peer.addrlen))
-        peer.connected = true;
-    return p2len + 2;
+    if (connect(peer.sock, &from->sa, peer.addrlen)) {
+        stftp_end(&next);
+        return -1;
+    }
+    peer.connected = true;
+    stftp_wipe(&sec.hs, sizeof sec.hs);
+    stftp_end(&sec.s);
+    sec.s = next;
+    memcpy(tp->th_stuff, p2, p2len);
+    return (int)p2len + 2;
 }
 
 /* Turn a plain request into the secure form */
@@ -245,7 +260,7 @@ static int sec_wrap_request(struct tftphdr **pkt, int size, int request)
     struct tftphdr *tp;
     char *p;
 
-    if (size - 2 > STFTP_MAX_P1 ||
+    if (size < 2 || size - 2 > STFTP_MAX_P1 ||
         stftp_client_request(&sec.hs, sec.kid, sec.psk, request,
                              (const uint8_t *)*pkt + 2, size - 2, value)) {
         xfree(*pkt);
@@ -873,7 +888,8 @@ makerequest(struct tftphdr **pkt, struct optreq *optreq,
      * namelen/modelen (both attacker/user-controlled) underflowing an
      * unsigned computation.
      */
-    if (namelen + modelen + optionlen > MAX_SEGSIZE) {
+    if (namelen > MAX_SEGSIZE || modelen > MAX_SEGSIZE - namelen ||
+        optionlen > MAX_SEGSIZE - namelen - modelen) {
         errno = ENAMETOOLONG;
         return -1;
     }
@@ -928,6 +944,8 @@ parse_oack(struct optreq *optack, const struct optreq *optreq,
         nul = memchr(cp, '\0', (size_t)(end - cp));
         if (!nul || nul == cp)
             return false;
+        if (cp == nul || !ascii_isdigit((unsigned char)*cp))
+            return false;
         errno = 0;
         value = strtoumax(cp, &value_end, 10);
         if (errno || value_end != nul)
@@ -945,10 +963,10 @@ parse_oack(struct optreq *optack, const struct optreq *optreq,
             optack->window  = value;
             optack->options |= 1 << PO_WINDOWSIZE;
         } else if (ascii_strcaseeq(option, "tsize")) {
-            if (badopts & (1 << PO_TSIZE))
+            if ((badopts & (1 << PO_TSIZE)) || value > (uintmax_t)OFF_T_MAX)
                 return false;
-            optack->tsize = value;
-            optack->options = 1 << PO_TSIZE;
+            optack->tsize = (off_t)value;
+            optack->options |= 1 << PO_TSIZE;
         } else {
             /* Server sent us a unknown, unrequested option response... */
             return false;
@@ -989,62 +1007,106 @@ static int nak(const char *name, int error, const char *msg)
     return err;
 }
 
+/* Return the length of a packet field, excluding its NUL terminator. */
+static size_t packet_field_len(const char *p, const char *end)
+{
+    const char *nul;
+
+    if (p >= end)
+        return 0;
+    nul = memchr(p, '\0', (size_t)(end - p));
+    return nul ? (size_t)(nul - p) : (size_t)(end - p);
+}
+
+static const char *packet_field_next(const char *p, const char *end,
+                                     size_t len)
+{
+    /* A short field means that memchr() found the terminator. */
+    return len < (size_t)(end - p) ? p + len + 1 : end;
+}
+
+static void packet_field_print(const char *p, size_t len)
+{
+    if (len)
+        fwrite(p, 1, len, stdout);
+}
+
 static void tpacket(const char *s, const struct tftphdr *tp, int n)
 {
-    uint16_t op = ntohs(tp->th_opcode);
-    const char *on;
+    uint16_t op;
+    const char *end, *p;
     const char *pfx = "";
+
+    if (!tp || n < 2) {
+        printf("%s invalid packet\n", s);
+        return;
+    }
+    op = ntohs(tp->th_opcode);
+    end = (const char *)tp + n;
+    p = (const char *)tp + 2;
 
     printf("%s %s (%u): ", s, packet_type(op), op);
     switch (op) {
     case RRQ:
     case WRQ:
     {
-        int fl, ml;
-        const char *file, *mode;
+        size_t len;
 
-        n -= 2;                 /* Skip header */
-        file = tp->th_stuff;
-        fl = n > 0 ? strnlen(file, n) : 0;
-        n -= fl + 1;
-        mode = file + fl + 1;
-        ml = n > 0 ? strnlen(mode, n) : 0;
-        n -= ml + 1;
-        on = mode + ml + 1;
-        printf("file \"%*s\", mode %*s", fl, file, ml, mode);
+        len = packet_field_len(p, end);
+        printf("file \"");
+        packet_field_print(p, len);
+        printf("\", mode ");
+        p = packet_field_next(p, end, len);
+        len = packet_field_len(p, end);
+        packet_field_print(p, len);
+        p = packet_field_next(p, end, len);
         pfx = ", ";
         goto print_options;
     }
-    break;
 
     case DATA:
-        printf("block %u, %d bytes\n", ntohs(tp->th_block), n - 4);
+        if (n >= 4)
+            printf("block %u, %d bytes\n", ntohs(tp->th_block), n - 4);
+        else
+            printf("packet too short\n");
         break;
 
     case ACK:
-        printf("block %u\n", ntohs(tp->th_block));
+        if (n >= 4)
+            printf("block %u\n", ntohs(tp->th_block));
+        else
+            printf("packet too short\n");
         break;
 
     case ERROR:
-        printf("code %u, \"%*s\"\n", ntohs(tp->th_code), n-2, tp->th_msg);
+        if (n >= 4) {
+            size_t len = packet_field_len(tp->th_msg, end);
+
+            printf("code %u, \"", ntohs(tp->th_code));
+            packet_field_print(tp->th_msg, len);
+            printf("\"\n");
+        } else {
+            printf("error packet too short\n");
+        }
         break;
 
     case OACK:
-        n -= 2;                 /* Skip header */
-        on = tp->th_stuff;
         goto print_options;
 
     print_options:
-        while (n > 0) {
-            const char *ov;
-            int nl, vl;
-            nl = strnlen(on, n);
-            n -= nl + 1;
-            ov = on + nl + 1;
-            vl = n > 0 ? strnlen(ov, n) : 0;
-            n -= vl + 1;
-            on = ov + vl + 1;
-            printf("%s%*s %*s", pfx, nl, on, vl, ov);
+        while (p < end) {
+            size_t nl = packet_field_len(p, end);
+
+            printf("%s", pfx);
+            packet_field_print(p, nl);
+            p = packet_field_next(p, end, nl);
+            if (p < end) {
+                size_t vl = packet_field_len(p, end);
+
+                putchar(' ');
+                packet_field_print(p, vl);
+                p = packet_field_next(p, end, vl);
+            }
             pfx = ", ";
         }
         putchar('\n');

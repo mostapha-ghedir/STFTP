@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include "stftp.h"
+#include "crypto/monocypher.h"
 
 static int failed;
 static int sv[2];
@@ -198,6 +199,445 @@ static void cache_api_bounds(void)
     stftp_end(&a);
 }
 
+static void cache_opcode_independence(void)
+{
+    static struct stftp_session a;
+    uint8_t first_pkt[12] = { 0, 3, 0, 1 };
+    uint8_t long_pkt[1500] = { 0, 3, 0, 5 };
+    uint8_t ack[4] = { 0, 4, 0, 1 };
+    uint8_t saved[64], saved_ack[64];
+    const uint8_t *first, *again, *ack_first, *ack_again;
+    int n, saved_n, ack_n;
+
+    stftp_end(&a);
+    a.active = true;
+    a.window = 4;
+    first = stftp_sealed_record(&a, first_pkt, sizeof first_pkt, &n);
+    check("cache: initial DATA record cached", first && n == 28);
+    if (!first)
+        return;
+    saved_n = n;
+    memcpy(saved, first, (size_t)n);
+
+    check("cache: oversized replacement is refused",
+          stftp_sealed_record(&a, long_pkt, sizeof long_pkt, &n) == NULL);
+    again = stftp_sealed_record(&a, first_pkt, sizeof first_pkt, &n);
+    check("cache: oversized attempt preserves old record",
+          again && n == saved_n && !memcmp(again, saved, (size_t)n));
+
+    ack_first = stftp_sealed_record(&a, ack, sizeof ack, &n);
+    check("cache: ACK has an independent same-block record",
+          ack_first && n == 20);
+    if (!ack_first) {
+        stftp_end(&a);
+        return;
+    }
+    ack_n = n;
+    memcpy(saved_ack, ack_first, (size_t)n);
+    ack_again = stftp_sealed_record(&a, ack, sizeof ack, &n);
+    check("cache: ACK retransmission is byte-identical",
+          ack_again && n == ack_n &&
+          !memcmp(ack_again, saved_ack, (size_t)n));
+    again = stftp_sealed_record(&a, first_pkt, sizeof first_pkt, &n);
+    check("cache: ACK does not disturb DATA retransmission",
+          again && n == saved_n && !memcmp(again, saved, (size_t)n));
+    stftp_end(&a);
+}
+
+static void receive_replay(void)
+{
+    static struct stftp_session tx, rx;
+    uint8_t p1[12] = { 0, 3, 0, 1, '1', '2', '3', '4', '5', '6', '7', '8' };
+    uint8_t p2[12] = { 0, 3, 0, 2, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h' };
+    uint8_t p3[12] = { 0, 3, 0, 3, 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p' };
+    uint8_t error[8] = { 0, 5, 0, 1, 'e', 'r', 'r', 0 };
+    uint8_t w1[64], w2[64], w3[64], we[64], bad[64], out[64];
+    int n1, n2, n3, ne;
+
+    stftp_end(&tx);
+    stftp_end(&rx);
+    tx.active = rx.active = true;
+    memset(tx.ktx, 0x42, sizeof tx.ktx);
+    memcpy(rx.krx, tx.ktx, sizeof rx.krx);
+
+    n1 = stftp_seal(&tx, p1, sizeof p1, w1, sizeof w1);
+    n2 = stftp_seal(&tx, p2, sizeof p2, w2, sizeof w2);
+    n3 = stftp_seal(&tx, p3, sizeof p3, w3, sizeof w3);
+    check("receive: three records sealed", n1 == 28 && n2 == 28 && n3 == 28);
+
+    memcpy(bad, w1, sizeof bad);
+    bad[n1 - 1] ^= 1;
+    check("receive: damaged record does not open", stftp_open(&rx, bad, n1, out, sizeof out) == -1);
+    check("receive: out-of-order record opens", stftp_open(&rx, w2, n2, out, sizeof out) == 12);
+    check("receive: earlier record still opens", stftp_open(&rx, w1, n1, out, sizeof out) == 12);
+    check("receive: duplicate is rejected", stftp_open(&rx, w1, n1, out, sizeof out) == -1);
+    check("receive: next record opens", stftp_open(&rx, w3, n3, out, sizeof out) == 12);
+    check("receive: older duplicate is rejected", stftp_open(&rx, w2, n2, out, sizeof out) == -1);
+
+    ne = stftp_seal(&tx, error, sizeof error, we, sizeof we);
+    check("receive: ERROR sealed", ne == 24);
+    check("receive: ERROR opens", stftp_open(&rx, we, ne, out, sizeof out) == 8);
+    check("receive: repeated ERROR is rejected", stftp_open(&rx, we, ne, out, sizeof out) == -1);
+    stftp_end(&tx);
+    stftp_end(&rx);
+}
+
+static void receive_window_boundary(void)
+{
+    static struct stftp_session tx, rx;
+    uint8_t packets[65][12], wires[65][28], out[64], damaged[28];
+    int lens[65], i;
+
+    stftp_end(&tx);
+    stftp_end(&rx);
+    tx.active = rx.active = true;
+    memset(tx.ktx, 0x42, sizeof tx.ktx);
+    memcpy(rx.krx, tx.ktx, sizeof rx.krx);
+    for (i = 0; i < 65; i++) {
+        memset(packets[i], 'a' + i, sizeof packets[i]);
+        packets[i][0] = 0;
+        packets[i][1] = 3;
+        packets[i][2] = (uint8_t)(i >> 8);
+        packets[i][3] = (uint8_t)i;
+        lens[i] = stftp_seal(&tx, packets[i], sizeof packets[i],
+                             wires[i], sizeof wires[i]);
+    }
+    check("receive window: 65 records sealed",
+          lens[0] == 28 && lens[64] == 28);
+    check("receive window: first and newest open",
+          stftp_open(&rx, wires[0], lens[0], out, sizeof out) == 12 &&
+          stftp_open(&rx, wires[64], lens[64], out, sizeof out) == 12);
+    check("receive window: oldest is outside recovery window",
+          stftp_open(&rx, wires[0], lens[0], out, sizeof out) == -1 &&
+          !rx.rx_replay);
+    check("receive window: missing record inside window opens",
+          stftp_open(&rx, wires[1], lens[1], out, sizeof out) == 12);
+    check("receive window: identical record inside window is replay",
+          stftp_open(&rx, wires[1], lens[1], out, sizeof out) == -1 &&
+          rx.rx_replay);
+    memcpy(damaged, wires[1], sizeof damaged);
+    damaged[sizeof damaged - 1] ^= 1;
+    check("receive window: damaged replay is not authenticated",
+          stftp_open(&rx, damaged, lens[1], out, sizeof out) == -1 &&
+          !rx.rx_replay);
+    stftp_end(&tx);
+    stftp_end(&rx);
+}
+
+static void opcode_nonce_spaces(void)
+{
+    static struct stftp_session tx, rx;
+    uint8_t data[12] = { 0, 3, 0, 1, 'd', 'a', 't', 'a', '1', '2', '3', '4' };
+    uint8_t ack[4] = { 0, 4, 0, 1 };
+    uint8_t wd[64], wa[64], out[64];
+    int nd, na;
+
+    stftp_end(&tx);
+    stftp_end(&rx);
+    tx.active = rx.active = true;
+    memset(tx.ktx, 0x42, sizeof tx.ktx);
+    memcpy(rx.krx, tx.ktx, sizeof rx.krx);
+    nd = stftp_seal(&tx, data, sizeof data, wd, sizeof wd);
+    na = stftp_seal(&tx, ack, sizeof ack, wa, sizeof wa);
+    check("opcode nonces: DATA and ACK with one block both seal",
+          nd == 28 && na == 20);
+    check("opcode nonces: DATA opens", stftp_open(&rx, wd, nd, out, sizeof out) == 12);
+    check("opcode nonces: ACK with same block opens",
+          stftp_open(&rx, wa, na, out, sizeof out) == 4 &&
+          rx.rx_windows[STFTP_WINDOW_DATA].used == 1 && rx.rx_windows[STFTP_WINDOW_ACK].used == 1);
+    check("opcode nonces: DATA duplicate is recognized",
+          stftp_open(&rx, wd, nd, out, sizeof out) == -1 && rx.rx_replay);
+    check("opcode nonces: ACK duplicate is recognized",
+          stftp_open(&rx, wa, na, out, sizeof out) == -1 && rx.rx_replay);
+    stftp_end(&tx);
+    stftp_end(&rx);
+}
+
+static void opcode_window_independence(void)
+{
+    static struct stftp_session tx, rx;
+    uint8_t data1[12] = { 0, 3, 0, 1, 'd', 'a', 't', 'a', '1', '2', '3', '4' };
+    uint8_t data2[12] = { 0, 3, 0, 2, 'd', 'a', 't', 'a', '5', '6', '7', '8' };
+    uint8_t data100[12] = { 0, 3, 0, 100, 'd', 'a', 't', 'a', '1', '0', '0', '0' };
+    uint8_t ack1[4] = { 0, 4, 0, 1 };
+    uint8_t ack2[4] = { 0, 4, 0, 2 };
+    uint8_t ack100[4] = { 0, 4, 0, 100 };
+    uint8_t w1[64], w2[64], w3[64], out[64];
+    int phase;
+
+    for (phase = 0; phase < 2; phase++) {
+        const uint8_t *first, *second, *third;
+        int first_len, second_len, third_len, n1, n2, n3;
+        int send_ok, receive_ok;
+
+        stftp_end(&tx);
+        stftp_end(&rx);
+        tx.active = rx.active = true;
+        memset(tx.ktx, 0x42, sizeof tx.ktx);
+        memcpy(rx.krx, tx.ktx, sizeof rx.krx);
+        if (!phase) {
+            first = data1; first_len = sizeof data1;
+            second = ack100; second_len = sizeof ack100;
+            third = data2; third_len = sizeof data2;
+        } else {
+            first = ack1; first_len = sizeof ack1;
+            second = data100; second_len = sizeof data100;
+            third = ack2; third_len = sizeof ack2;
+        }
+        n1 = stftp_seal(&tx, first, first_len, w1, sizeof w1);
+        n2 = stftp_seal(&tx, second, second_len, w2, sizeof w2);
+        n3 = stftp_seal(&tx, third, third_len, w3, sizeof w3);
+        send_ok = n1 == first_len + STFTP_TAG &&
+                  n2 == second_len + STFTP_TAG &&
+                  n3 == third_len + STFTP_TAG;
+        check(phase ? "opcode windows: ACK advances independently of DATA" :
+                      "opcode windows: DATA advances independently of ACK",
+              send_ok && tx.tx_windows[STFTP_WINDOW_DATA].hi ==
+                  (phase ? 100 : 2) &&
+                  tx.tx_windows[STFTP_WINDOW_ACK].hi == (phase ? 2 : 100));
+        receive_ok = send_ok &&
+            stftp_open(&rx, w1, n1, out, sizeof out) == first_len &&
+            stftp_open(&rx, w2, n2, out, sizeof out) == second_len &&
+            stftp_open(&rx, w3, n3, out, sizeof out) == third_len &&
+            rx.rx_windows[STFTP_WINDOW_DATA].hi == (phase ? 100 : 2) &&
+            rx.rx_windows[STFTP_WINDOW_ACK].hi == (phase ? 2 : 100);
+        check(phase ? "opcode windows: ACK receive window is independent" :
+                      "opcode windows: DATA receive window is independent",
+              receive_ok);
+    }
+    stftp_end(&tx);
+    stftp_end(&rx);
+}
+
+static void ack_shape(void)
+{
+    static struct stftp_session tx, rx;
+    uint8_t extended[5] = { 0, 4, 0, 1, 'x' };
+    uint8_t valid[4] = { 0, 4, 0, 1 };
+    uint8_t wire[64], out[64], nonce[12] = { 0 };
+    uint64_t n = ((uint64_t)4 << 56) | 1;
+    crypto_aead_ctx ctx;
+    int i, w;
+
+    stftp_end(&tx);
+    stftp_end(&rx);
+    tx.active = rx.active = true;
+    memset(tx.ktx, 0x42, sizeof tx.ktx);
+    memcpy(rx.krx, tx.ktx, sizeof rx.krx);
+    check("ACK with a payload is not sealed",
+          stftp_seal(&tx, extended, sizeof extended, wire, sizeof wire) == -1 &&
+          !tx.tx_windows[STFTP_WINDOW_ACK].used);
+
+    /* Construct an authenticated extended ACK directly: the open path must
+     * reject its shape even when its AEAD tag is valid. */
+    for (i = 0; i < 8; i++)
+        nonce[4 + i] = n >> (8 * i);
+    crypto_aead_init_ietf(&ctx, tx.ktx, nonce);
+    memcpy(wire, extended, 4);
+    crypto_aead_write(&ctx, wire + 4, wire + 5, wire, 4,
+                      extended + 4, 1);
+    crypto_wipe(&ctx, sizeof ctx);
+    check("authenticated extended ACK is refused without consuming nonce",
+          stftp_open(&rx, wire, 21, out, sizeof out) == -1 &&
+          !rx.rx_windows[STFTP_WINDOW_DATA].hi && !rx.rx_windows[STFTP_WINDOW_ACK].used);
+
+    w = stftp_seal(&tx, valid, sizeof valid, wire, sizeof wire);
+    check("valid ACK still opens after malformed shape",
+          w == 20 && stftp_open(&rx, wire, w, out, sizeof out) == 4 &&
+          rx.rx_windows[STFTP_WINDOW_ACK].used == 1);
+    stftp_end(&tx);
+    stftp_end(&rx);
+}
+
+static void overlap_bounds(void)
+{
+    static struct stftp_session tx, rx;
+    uint8_t pkt[64] = { 0, 3, 0, 1, 'd', 'a', 't', 'a' };
+    uint8_t wire[64], storage[128], out[64];
+    int n;
+
+    stftp_end(&tx);
+    stftp_end(&rx);
+    tx.active = rx.active = true;
+    memset(tx.ktx, 0x42, sizeof tx.ktx);
+    memcpy(rx.krx, tx.ktx, sizeof rx.krx);
+    n = stftp_seal(&tx, pkt, 12, wire, sizeof wire);
+    check("overlap: initial record seals", n == 28);
+    memcpy(storage, wire, (size_t)n);
+    check("overlap: partial open overlap is inert",
+          stftp_open(&rx, storage, n, storage + 1, sizeof storage - 1) == -1 &&
+          !rx.rx_windows[STFTP_WINDOW_DATA].hi && !rx.rx_windows[STFTP_WINDOW_DATA].used && !rx.rx_replay);
+    check("overlap: disjoint open still works",
+          stftp_open(&rx, wire, n, out, sizeof out) == 12 &&
+          !memcmp(out, pkt, 12));
+
+    stftp_end(&tx);
+    tx.active = true;
+    memset(tx.ktx, 0x42, sizeof tx.ktx);
+    memset(pkt, 0, sizeof pkt);
+    pkt[1] = 3; pkt[3] = 1;
+    check("overlap: partial seal overlap is inert",
+          stftp_seal(&tx, pkt, 12, pkt + 1, sizeof pkt - 1) == -1 &&
+          !tx.tx_windows[STFTP_WINDOW_DATA].hi && !tx.tx_windows[STFTP_WINDOW_DATA].used);
+    stftp_end(&tx);
+    stftp_end(&rx);
+}
+
+static void deliver_replay(void)
+{
+    static struct stftp_session tx, rx, fresh;
+    uint8_t p1[12] = { 0, 3, 0, 1, '1', '2', '3', '4', '5', '6', '7', '8' };
+    uint8_t p2[12] = { 0, 3, 0, 2, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h' };
+    uint8_t changed[12], w1[64], w2[64], wc[64], out[64];
+    int n1, n2, nc;
+
+    stftp_end(&tx);
+    stftp_end(&rx);
+    stftp_end(&fresh);
+    tx.active = rx.active = fresh.active = true;
+    memset(tx.ktx, 0x42, sizeof tx.ktx);
+    memcpy(rx.krx, tx.ktx, sizeof rx.krx);
+    memcpy(fresh.ktx, tx.ktx, sizeof fresh.ktx);
+    rx.window = 1;
+    check("deliver replay: receive buffer reserved", !stftp_reserve(&rx, 0));
+
+    n1 = stftp_seal(&tx, p1, sizeof p1, w1, sizeof w1);
+    n2 = stftp_seal(&tx, p2, sizeof p2, w2, sizeof w2);
+    memcpy(rx.rx, w2, n2);
+    check("deliver replay: out-of-order record delivered",
+          stftp_deliver(&rx, n2, out, sizeof out) == 12);
+    memcpy(rx.rx, w1, n1);
+    check("deliver replay: earlier record delivered",
+          stftp_deliver(&rx, n1, out, sizeof out) == 12);
+    memcpy(rx.rx, w2, n2);
+    check("deliver replay: identical retransmission remains available",
+          stftp_deliver(&rx, n2, out, sizeof out) == 12);
+
+    memcpy(changed, p1, sizeof changed);
+    changed[4] ^= 1;
+    nc = stftp_seal(&fresh, changed, sizeof changed, wc, sizeof wc);
+    memcpy(rx.rx, wc, nc);
+    check("deliver replay: different record with a used nonce is refused",
+          stftp_deliver(&rx, nc, out, sizeof out) == -1);
+    stftp_end(&tx);
+    stftp_end(&rx);
+    stftp_end(&fresh);
+}
+
+static void deliver_bounds(void)
+{
+    static struct stftp_session tx, rx, fresh;
+    uint8_t p1[12] = { 0, 3, 0, 1, '1', '2', '3', '4', '5', '6', '7', '8' };
+    uint8_t p2[12] = { 0, 3, 0, 2, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h' };
+    uint8_t w1[64], w2[64], bad[64], out[64];
+    int n1, n2, i;
+
+    stftp_end(&tx);
+    stftp_end(&rx);
+    stftp_end(&fresh);
+    tx.active = rx.active = fresh.active = true;
+    memset(tx.ktx, 0x42, sizeof tx.ktx);
+    memcpy(rx.krx, tx.ktx, sizeof rx.krx);
+    memcpy(fresh.krx, tx.ktx, sizeof fresh.krx);
+    rx.window = 1;
+    check("deliver bounds: receive buffer reserved", !stftp_reserve(&rx, 0));
+    n1 = stftp_seal(&tx, p1, sizeof p1, w1, sizeof w1);
+    n2 = stftp_seal(&tx, p2, sizeof p2, w2, sizeof w2);
+
+    /* A destination too small for even the TFTP header is not an
+     * authenticated delivery and must not consume the record nonce. */
+    for (i = 0; i < 3; i++) {
+        int capacity = i == 0 ? 0 : i == 1 ? 1 : 3;
+
+        memcpy(rx.rx, w1, n1);
+        memset(out, 0xa5, sizeof out);
+        check("deliver bounds: short destination is inert",
+              stftp_deliver(&rx, n1, out, capacity) == -1 &&
+              rx.rx_windows[STFTP_WINDOW_DATA].hi == 0 && rx.rx_windows[STFTP_WINDOW_DATA].used == 0 && !rx.rx_replay &&
+              out[0] == 0xa5);
+    }
+    check("open bounds: zero destination is inert",
+          stftp_open(&fresh, w1, n1, out, 0) == -1 &&
+          fresh.rx_windows[STFTP_WINDOW_DATA].hi == 0 && fresh.rx_windows[STFTP_WINDOW_DATA].used == 0 && !fresh.rx_replay);
+    check("open bounds: short destination is inert",
+          stftp_open(&fresh, w1, n1, out, 4) == -1 &&
+          fresh.rx_windows[STFTP_WINDOW_DATA].hi == 0 && fresh.rx_windows[STFTP_WINDOW_DATA].used == 0 && !fresh.rx_replay);
+    check("open bounds: full destination still opens",
+          stftp_open(&fresh, w1, n1, out, sizeof out) == 12 &&
+          !memcmp(out, p1, sizeof p1));
+
+    /* With a complete header, an oversized DATA record is authenticated and
+     * reported at its original length.  Its identical retransmission remains
+     * available, while a damaged copy does not change the replay state. */
+    memcpy(rx.rx, w1, n1);
+    memset(out, 0xa5, sizeof out);
+    check("deliver bounds: header-only DATA reports original length",
+          stftp_deliver(&rx, n1, out, 4) == 12 &&
+          !memcmp(out, p1, 4) && out[4] == 0xa5 &&
+          rx.rx_windows[STFTP_WINDOW_DATA].hi == 1 && rx.rx_windows[STFTP_WINDOW_DATA].used == 1);
+    memcpy(rx.rx, w1, n1);
+    check("deliver bounds: truncated retransmission remains available",
+          stftp_deliver(&rx, n1, out, 4) == 12 && rx.rx_replay &&
+          rx.rx_windows[STFTP_WINDOW_DATA].hi == 1 && rx.rx_windows[STFTP_WINDOW_DATA].used == 1);
+    memcpy(bad, w1, n1);
+    bad[n1 - 1] ^= 1;
+    memcpy(rx.rx, bad, n1);
+    check("deliver bounds: damaged duplicate is inert",
+          stftp_deliver(&rx, n1, out, sizeof out) == -1 &&
+          !rx.rx_replay && rx.rx_windows[STFTP_WINDOW_DATA].hi == 1 && rx.rx_windows[STFTP_WINDOW_DATA].used == 1);
+    memcpy(rx.rx, w1, n1);
+    memset(out, 0, sizeof out);
+    check("deliver bounds: exact destination still opens replay",
+          stftp_deliver(&rx, n1, out, sizeof p1) == 12 &&
+          !memcmp(out, p1, sizeof p1) && rx.rx_replay);
+
+    memcpy(rx.rx, w2, n2);
+    check("deliver bounds: new DATA with short destination is reported",
+          stftp_deliver(&rx, n2, out, 4) == 12 &&
+          rx.rx_windows[STFTP_WINDOW_DATA].hi == 2 && rx.rx_windows[STFTP_WINDOW_DATA].used == 3);
+    memcpy(rx.rx, w2, n2);
+    check("deliver bounds: new DATA retransmission remains available",
+          stftp_deliver(&rx, n2, out, sizeof out) == 12 && rx.rx_replay);
+    stftp_end(&tx);
+    stftp_end(&rx);
+    stftp_end(&fresh);
+}
+
+static void invalid_arguments(void)
+{
+    uint8_t out[64], msg[48] = { 0 };
+    size_t len = 123, plen = 123;
+    struct stftp_session s = { 0 }, huge = { 0 };
+
+    huge.window = 1;
+    check("reserve rejects a capacity beyond int interfaces",
+          stftp_reserve(&huge, (size_t)INT_MAX) == -1);
+    out[0] = 0xa5;
+    check("b64 encode rejects a missing input without stale output",
+          stftp_b64_encode(NULL, 1, (char *)out) == 0 && out[0] == 0);
+    check("b64 decode rejects a NULL input and clears the length",
+          stftp_b64_decode(NULL, out, sizeof out, &len) == -1 && len == 0);
+    len = 123;
+    check("b64 decode rejects a NULL output with capacity",
+          stftp_b64_decode("", NULL, 1, &len) == -1 && len == 0);
+    len = 123;
+    check("b64 decode accepts empty input with a NULL output",
+          stftp_b64_decode("", NULL, 0, &len) == 0 && len == 0);
+    check("b64 decode rejects a NULL length",
+          stftp_b64_decode("", out, sizeof out, NULL) == -1);
+    len = 123;
+    check("client finish invalid arguments clear the length",
+          stftp_client_finish(NULL, "", out, &len, &s) == -1 && len == 0);
+    len = 123;
+    check("server request invalid arguments clear the length",
+          stftp_server_request(NULL, NULL, 0, NULL, out, &len) == NULL &&
+          len == 0);
+    plen = 123;
+    check("Noise read invalid arguments clear the length",
+          stftp_hs_read(NULL, msg, sizeof msg, out, &plen) == -1 && plen == 0);
+    stftp_end(NULL);                 /* NULL cleanup is explicitly safe */
+}
+
 static int load(const char *size)
 {
     static const char path[] = "test-record.keys";
@@ -221,9 +661,19 @@ int main(void)
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv))
         return 2;
     retransmission();
+    receive_replay();
+    receive_window_boundary();
+    opcode_nonce_spaces();
+    opcode_window_independence();
+    ack_shape();
+    overlap_bounds();
+    deliver_replay();
+    deliver_bounds();
     cache_bounds();
     cache_api_bounds();
+    cache_opcode_independence();
     error_nonce();
+    invalid_arguments();
     check("max_size 100 accepted", !load("100"));
     check("max_size -1 rejected", load("-1") == -1);
     check("max_size +1 rejected", load("+1") == -1);

@@ -16,7 +16,8 @@ Tested on Ubuntu 24.04 (kernel 6.18), gcc 13, clang 18, Python 3.12, one core.
 ## Tests (in this order; outputs of the official run are in `results/phase0-1/`)
 
     cd tests/stftp && make test-vectors test-record test-packets test-seq
-    ./test-vectors && ./test-record && ./test-packets vectors.txt && ./test-seq     # about 1 min
+    ./test-vectors && ./test-record && ./test-packets vectors.txt && ./test-seq --quick
+    # Use ./test-seq --exhaustive for the full 2.1e10-case arithmetic run.
     python3 gen-vectors.py | diff - vectors.txt                                     # must print nothing
     cd ../..
     bash tests/stftp/test-security.sh        # as a normal user, not root

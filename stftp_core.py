@@ -66,14 +66,30 @@ class Handshake:
 
 P2_PAD = 128          # every P2 is zero-padded to this length on the wire
 
+def valid_p2(p2):
+    """Logical P2: empty, or non-empty name/value pairs ending in NUL."""
+    if not p2:
+        return True
+    if p2[-1] != 0:
+        return False
+    fields = p2[:-1].split(b"\0")
+    return len(fields) % 2 == 0 and all(fields)
+
 def pad_p2(p2):
-    assert len(p2) <= P2_PAD and (not p2 or (p2[-1] == 0 and (len(p2) == 1 or p2[-2] != 0)))
+    if len(p2) > P2_PAD or not valid_p2(p2):
+        raise ValueError("invalid logical P2")
     return p2 + bytes(P2_PAD - len(p2))
 
 def unpad_p2(b):
-    assert len(b) == P2_PAD
+    if len(b) != P2_PAD:
+        raise ValueError("P2 must contain exactly 128 bytes")
     n = len(b.rstrip(b"\0"))
-    return b[:n + 1] if n else b""
+    if n == P2_PAD:
+        raise ValueError("P2 has no terminating NUL")
+    p2 = b[:n + 1] if n else b""
+    if not valid_p2(p2):
+        raise ValueError("P2 is not a sequence of non-empty name/value pairs")
+    return p2
 
 def protect(key, opcode, seq, plaintext=b"", code=None):
     assert 0 <= seq < 2**56

@@ -154,6 +154,8 @@ int main(void) {
         ok &= stftp_open(&b, w1, 24, out, 64) < 0;
         printf("%s record layer\n", ok ? "PASS" : "FAIL");
         fail |= !ok;
+        stftp_end(&a);
+        stftp_end(&b);
     }
 
     if (fail) { printf("TESTS FAILED\n"); return 1; }

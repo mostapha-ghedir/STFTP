@@ -32,6 +32,9 @@ options are. A logical P2 is empty, or ends with the NUL of a non-empty value.
 The receiver requires exactly 128 bytes, then drops the zero padding: the
 logical P2 ends with the NUL following the last non-zero byte. At most 128
 bytes of options can be granted (the server's options need about 108).
+The receiver rejects a payload with no room for that terminating NUL or with
+a dangling name, an empty value, or an odd number of fields; it never invents
+an extra output byte or activates a session for a malformed P2.
 
 ## Records
 DATA/ACK = opcode | block | ciphertext | tag(16)
@@ -52,7 +55,13 @@ Block number wraps to 0; other rollover values are rejected.
   re-read a file to rebuild a sent packet.
 - Never encrypt in place in the retransmission buffer; encrypt on-the-fly
   from the plaintext buffer.
-- A packet failing authentication is dropped silently.
+- A packet failing authentication is dropped silently. Successfully
+  decrypted DATA and ACK nonces are tracked in separate 64-entry receive
+  windows and repeated nonces are rejected as new records; the fixed ERROR
+  nonce is accepted once. An identical authenticated retransmission is passed to the
+  TFTP engine (without marking a new nonce) so duplicate-data ACKs and
+  out-of-order recovery still work. A different record using a used nonce,
+  or a record outside the window, is dropped.
 - Client takes the server port only from a valid OACK, ignores
   unauthenticated replies, never falls back to plain TFTP.
 - Server order: size/format, kid lookup, P1 tag, permissions, X25519.
@@ -70,9 +79,10 @@ Block number wraps to 0; other rollover values are rejected.
 - Never log keys.
 
 ## Lightness
-- Per packet: O(payload) time, O(1) extra state, no heap allocation,
-  no unnecessary copies.
-- Buffers: at most O(windowsize * blksize).
+- Per packet: O(payload) time, O(1) extra state; replay metadata uses bounded
+  on-demand heap storage rather than growing with packet history.
+- Buffers: at most O(windowsize * blksize), with separate bounded DATA and ACK
+  caches and no unnecessary copies.
 - Key lookup: sorted table and binary search, O(log N).
 - At most one new small dependency set; justify its size.
 - Targets: <20 KB added flash, <2 KB RAM per session without block buffers,
@@ -101,14 +111,22 @@ cleartext request (which is empty for S-TFTP).
   cannot tell an existing file from a missing one by length. Timing is not
   equalised: the server does more work for a request that opens a file.
 - In secure mode windowsize is at most 64 (STFTP_MAX_WINDOW) on both sides: the
-  sender keeps the sealed records of one window, at most 64 x (blksize + 20)
-  bytes. A client refuses a larger window granted by a server.
+  sender keeps a separate bounded cache for DATA and for ACK, each with at most
+  64 slots. A client refuses a larger window granted by a server.
 - The kid and P1 tag are verified by the listener before fork(). Invalid
   secure requests get no reply; plain requests get a short ERROR.
 - The client gives up a handshake after waits of 1, 2, 4 and 8 times the
   retransmission interval.
 - File names are relative to the device directory. Symbolic links are
   resolved as if that directory were the root (refused without openat2()).
+  Opens use nonblocking mode and `fstat()`; only regular files are accepted,
+  so a FIFO or device cannot block a worker during path validation.
+- The server prepares and validates the responder ephemeral key in the
+  per-kid worker before opening a file. The same DH is reused for msg2;
+  low-order client public keys are rejected without file access.
+- Secure reads defer their file lock until the first authenticated ACK;
+  uploads create only a temporary file after the client is proven.
 - Sealed records of the current window are kept and retransmitted as they
-  are: at most windowsize * (blksize + 20) bytes on the sending side.
+  are in the opcode's own cache; each cache has at most windowsize slots,
+  including its fixed record header and alignment overhead.
 - The half-open limit is per listener process; inetd instances do not share it.

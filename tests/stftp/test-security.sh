@@ -34,6 +34,14 @@ for mode in silent forge; do
 done
 out=$(probe rrq ack missing)
 check "error is delivered after proof" 'grep -q "opcode=5 code=1" <<<"$out"'
+
+# Opening a FIFO must not wait for a reader/writer before authentication and
+# file-type validation.  The error remains deferred until the client proves
+# the session keys, just like a missing-file error.
+mkfifo "$D/root/fifo" || exit 1
+out=$(probe rrq ack fifo)
+check "FIFO RRQ is rejected after proof" 'grep -q "opcode=5 code=2" <<<"$out"'
+
 # The OACK must have one length, whatever the file and the options
 lens=
 for args in "rrq silent exists" "rrq silent missing" "rrq silent denied" "rrq silent exists blksize 1024 tsize 0" \

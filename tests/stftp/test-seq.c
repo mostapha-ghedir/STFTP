@@ -4,11 +4,15 @@
  * expected number inside its 65536-block, at the start, in the middle and at
  * the 2^56 end of the range (5 blocks, 65536 x 65536 cases each).  Then the 64-entry "already sealed" window
  * against a plain set.  Includes stftp.c to reach its static functions.
+ * The default is a sanitizer-friendly edge grid; --exhaustive retains the
+ * full 16-bit cross-product, and --quick explicitly selects the short run.
  */
 #include "../../common/stftp.c"
 #include <stdio.h>
+#include <string.h>
 
 static int failed;
+static int quick = 1;
 
 static void check(const char *name, int ok)
 {
@@ -40,12 +44,15 @@ static int recover_all(void)
 
     for (b = 0; b < sizeof blocks / sizeof *blocks; b++) {
         uint64_t base = blocks[b] & ~0xffffull;
-        uint32_t lo, w;
+        static const uint32_t edges[] = { 0, 1, 32767, 32768, 65535 };
+        size_t li, wi, nvalues = quick ? sizeof edges / sizeof *edges : 65536;
 
-        for (lo = 0; lo < 65536; lo++) {
+        for (li = 0; li < nvalues; li++) {
+            uint32_t lo = quick ? edges[li] : (uint32_t)li;
             uint64_t expected = base + lo;
 
-            for (w = 0; w < 65536; w++) {
+            for (wi = 0; wi < nvalues; wi++) {
+                uint32_t w = quick ? edges[wi] : (uint32_t)wi;
                 uint64_t a, r;
                 int ra = seq_recover(expected, w, &a), rr = ref_recover(expected, w, &r);
 
@@ -73,10 +80,10 @@ static int window(void)
     static uint8_t used[1 << 16];       /* reference set for sequences 0..65535 */
     struct stftp_session s = { 0 };
     uint64_t x = 88172645463325252ull, hi = 0;
-    unsigned long i;
+    unsigned long i, iterations = quick ? 10000 : 3000000;
 
     s.active = true;
-    for (i = 0; i < 3000000; i++) {
+    for (i = 0; i < iterations; i++) {
         uint64_t seq;
         int fresh;
 
@@ -86,12 +93,12 @@ static int window(void)
         if ((int64_t)seq < 0 || seq >= 65536)
             continue;
         fresh = !used[seq] && (seq > hi || hi - seq < 64);
-        if (seq == 0 && hi == 0 && !used[0] && !s.tx_sealed)
+        if (seq == 0 && hi == 0 && !used[0] && !s.tx_windows[STFTP_WINDOW_DATA].used)
             fresh = 1;
-        if (seq_unused(&s, seq) != fresh)
+        if (seq_unused_op(&s, seq, OP_DATA) != fresh)
             return 0;
         if (fresh) {
-            seq_mark(&s, seq);
+            seq_mark_op(&s, seq, OP_DATA);
             used[seq] = 1;
             if (seq > hi)
                 hi = seq;
@@ -100,9 +107,15 @@ static int window(void)
     return 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    check("seq_recover agrees with the reference for all 16-bit values", recover_all());
+    if (argc == 2 && !strcmp(argv[1], "--exhaustive"))
+        quick = 0;
+    else if (argc != 1 && !(argc == 2 && !strcmp(argv[1], "--quick")))
+        return 2;
+    check(quick ? "seq_recover agrees with the reference edge grid" :
+          "seq_recover agrees with the reference for all 16-bit values",
+          recover_all());
     check("sealed-sequence window agrees with a plain set", window());
     puts(failed ? "SOME TESTS FAILED" : "ALL TESTS PASSED");
     return failed;

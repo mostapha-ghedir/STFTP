@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "stftp.h"
+#include "crypto/monocypher.h"
 
 #define MAXV 4096
 static struct { char name[32]; uint8_t d[MAXV]; size_t n; } v[64];
@@ -92,6 +93,142 @@ static size_t frame_oack(uint8_t *o, const char *value)
     return 8 + l;
 }
 
+static void p2_check(const char *name, int ok)
+{
+    printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+    failed |= !ok;
+}
+
+/* Exercise the client with authenticated, deliberately malformed P2 payloads.
+ * The server-side Noise message is built directly because stftp_server_reply()
+ * correctly refuses to generate some of these malformed logical values. */
+static void p2_case(const char *name, const uint8_t *payload, size_t payload_len,
+                    int want_success, size_t want_len)
+{
+    struct stftp_key key = { 0 };
+    struct stftp_keytab tab = { &key, 1 };
+    struct stftp_hs c, s;
+    struct stftp_session session = { 0 };
+    uint8_t p1[] = "f\0octet\0", decrypted[STFTP_MAX_P1];
+    uint8_t msg[STFTP_MAX_P2 + 48], out[STFTP_MAX_P2];
+    char request[STFTP_MAX_VALUE], reply[STFTP_MAX_VALUE];
+    size_t p1len = 0, msglen, outlen = 0;
+    int rc, ok, server_rejected = 1;
+
+    memcpy(key.kid, "\1\2\3\4\5\6\7\10", 8);
+    memset(key.psk, 0x42, sizeof key.psk);
+    key.rd = key.wr = true;
+    key.dir = "/";
+    key.max_size = 1000000;
+    rngn = 0;
+    stftp_test_rng = rng_fill;
+    if (stftp_client_request(&c, key.kid, key.psk, 1, p1, sizeof p1 - 1,
+                             request) ||
+        !stftp_server_request(&s, &tab, 1, request, decrypted, &p1len) ||
+        stftp_server_prepare(&s)) {
+        p2_check(name, 0);
+        return;
+    }
+    if (!want_success) {
+        struct stftp_hs rejected = s;
+        struct stftp_session rejected_session = { 0 };
+        char rejected_value[STFTP_MAX_VALUE];
+
+        server_rejected = stftp_server_reply(&rejected, payload, payload_len,
+                                              rejected_value,
+                                              &rejected_session) == -1 &&
+                          !rejected_session.active;
+        stftp_wipe(&rejected, sizeof rejected);
+        stftp_end(&rejected_session);
+    }
+    msglen = stftp_hs_write(&s, NULL, payload, payload_len, msg);
+    stftp_b64_encode(msg, msglen, reply);
+    memset(out, 0xa5, sizeof out);
+    rc = stftp_client_finish(&c, reply, out, &outlen, &session);
+    if (want_success) {
+        ok = !rc && session.active && outlen == want_len &&
+             (!want_len || !memcmp(out, payload, want_len));
+    } else {
+        /* Invalid input must not activate a session or invent an output byte. */
+        ok = rc && !session.active && outlen == 0 &&
+             out[0] == 0xa5 && out[STFTP_P2_PAD] == 0xa5;
+    }
+    ok &= server_rejected;
+    p2_check(name, ok);
+    stftp_end(&session);
+}
+
+static void low_order_boundary(void)
+{
+    struct stftp_hs hs, before;
+    uint8_t e[32], psk[32] = { 0x42 }, prologue[] = "test";
+    uint8_t dh[32], zero[32] = { 0 }, msg[48] = { 0 };
+    uint8_t payload = 0, out[64];
+    size_t plen = 123;
+
+    memset(e, 0x44, sizeof e);
+    crypto_x25519(dh, e, zero);
+    p2_check("X25519 all-zero peer produces the all-zero DH boundary",
+             !crypto_verify32(dh, zero));
+
+    /* Responder preparation and msg2 writing must both reject the key without
+     * changing the handshake or emitting a partial public-key message. */
+    stftp_hs_init(&hs, 0, psk, prologue, sizeof prologue - 1);
+    before = hs;
+    p2_check("low-order peer key is rejected during preparation",
+             stftp_hs_prepare(&hs, e) != 0 &&
+             !memcmp(&hs, &before, sizeof hs));
+    memset(out, 0xa5, sizeof out);
+    p2_check("low-order peer key is rejected during msg2 writing",
+             stftp_hs_write(&hs, e, &payload, 1, out) == 0 &&
+             !memcmp(&hs, &before, sizeof hs) && out[0] == 0xa5 &&
+             out[sizeof out - 1] == 0xa5);
+
+    /* The initiator has the same explicit all-zero shared-secret check when
+     * reading the responder's message.  Failure is transactional too. */
+    stftp_hs_init(&hs, 1, psk, prologue, sizeof prologue - 1);
+    memcpy(hs.e_priv, e, sizeof e);
+    before = hs;
+    p2_check("low-order peer key is rejected during message reading",
+             stftp_hs_read(&hs, msg, sizeof msg, NULL, &plen) == -1 &&
+             plen == 0 && !memcmp(&hs, &before, sizeof hs));
+}
+
+static void p2_boundaries(void)
+{
+    uint8_t bad[STFTP_P2_PAD], empty[STFTP_P2_PAD] = { 0 };
+    uint8_t normal[STFTP_P2_PAD] = { 0 }, full[STFTP_P2_PAD];
+    uint8_t dangling[STFTP_P2_PAD] = { 0 }, empty_value[STFTP_P2_PAD] = { 0 };
+    uint8_t odd_fields[STFTP_P2_PAD] = { 0 };
+    uint8_t longer[STFTP_P2_PAD + 1];
+    static const uint8_t logical[] = "blksize\0" "1024\0";
+    size_t i;
+
+    memset(bad, 'A', sizeof bad);       /* no NUL terminator at all */
+    memcpy(dangling, "foo\0", 4);
+    memcpy(empty_value, "foo\0\0", 5);
+    memcpy(odd_fields, "foo\0bar\0baz\0", 12);
+    memcpy(normal, logical, sizeof logical - 1);
+    for (i = 0; i < sizeof full; i += 4) {
+        full[i] = 'a'; full[i + 1] = 0;
+        full[i + 2] = 'b'; full[i + 3] = 0;
+    }
+    memset(longer, 'A', sizeof longer);
+
+    p2_case("P2 rejects a missing terminating NUL", bad, sizeof bad, 0, 0);
+    p2_case("P2 rejects a short wire payload", bad, sizeof bad - 1, 0, 0);
+    p2_case("P2 rejects a long wire payload", longer, sizeof longer, 0, 0);
+    p2_case("P2 rejects a dangling option name", dangling, sizeof dangling, 0, 0);
+    p2_case("P2 rejects an empty option value", empty_value, sizeof empty_value, 0, 0);
+    p2_case("P2 rejects an odd number of fields", odd_fields, sizeof odd_fields, 0, 0);
+    p2_case("P2 accepts an empty padded value", empty, sizeof empty, 1, 0);
+    p2_case("P2 accepts ordinary options", normal, sizeof normal, 1,
+            sizeof logical - 1);
+    p2_case("P2 accepts a full 128-byte logical value", full, sizeof full, 1,
+            sizeof full);
+    low_order_boundary();
+}
+
 int main(int argc, char **argv)
 {
     struct stftp_key key = { .rd = true, .wr = true, .dir = "/", .max_size = 1 };
@@ -165,7 +302,14 @@ int main(int argc, char **argv)
             printf("%s data1 opens at the client\n", w == (int)sizeof data1 ? "PASS" : "FAIL");
             failed |= w != (int)sizeof data1;
 
-            ss.tx_hi = 65530; cs.rx_hi = 65530; cs.tx_hi = 65530; ss.rx_hi = 65530;
+            unsigned int wi;
+
+            for (wi = 0; wi < 2; wi++) {
+                ss.tx_windows[wi].hi = 65530;
+                cs.rx_windows[wi].hi = 65530;
+                cs.tx_windows[wi].hi = 65530;
+                ss.rx_windows[wi].hi = 65530;
+            }
             w = stftp_seal(&ss, d65537, sizeof d65537, got, sizeof got);
             check("data65537", got, w);
             w = stftp_open(&cs, got, w, out, sizeof out);
@@ -185,6 +329,7 @@ int main(int argc, char **argv)
         stftp_end(&cs);
         stftp_end(&ss);
     }
+    p2_boundaries();
     puts(failed ? "SOME TESTS FAILED" : "ALL TESTS PASSED");
     return failed;
 }

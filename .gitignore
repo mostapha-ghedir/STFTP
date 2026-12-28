@@ -42,6 +42,7 @@ __pycache__/
 /tests/stftp/test-record
 /tests/stftp/test-packets
 /tests/stftp/test-seq
+/tests/stftp/test-error
 /fuzz/build/
 /fuzz/fuzz-handshake
 /fuzz/fuzz-record
