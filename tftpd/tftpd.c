@@ -3025,7 +3025,6 @@ static int sec_check_upload(const char *filename, int mode,
             *errmsg = "Forbidden directory";
             return EACCESS;
         }
-        filename = build_path(dopt.path_prefix, list);
         free(list);
     }
 

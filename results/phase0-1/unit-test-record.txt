@@ -5,6 +5,11 @@ PASS changed buffer still sends the stored record
 PASS block older than the window is refused
 PASS ACKs: late first use and stored repeats
 PASS only one ERROR per session, encrypted once
+PASS window of 64 accepted
+PASS window of 65 refused
+PASS first record sets the slot size
+PASS a longer record than the slots is refused
+PASS shorter records still work
 PASS max_size 100 accepted
 PASS max_size -1 rejected
 PASS max_size +1 rejected

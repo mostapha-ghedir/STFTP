@@ -14,6 +14,16 @@
 
 Plan item 0.5 (negative `max_size`): the parser already rejected it; a test now proves it.
 
+## Later in the same work (commit "fixed-length OACK ...")
+
+* **Fixed-length OACK:** P2 is zero-padded to 128 bytes (`STFTP_P2_PAD`); every OACK is 244 bytes. Wire change: old and
+  new builds do not interoperate (the prologue change already guaranteed that).
+* **Stale upload files** are removed at start-up (standalone/systemd mode) using a lock held by the writer.
+* **Client window cap:** `stftp_reserve()` refuses windowsize > 64.
+* **m4:** `rec.c` removed; `m4/` uses `common/stftp.c` with `-DSTFTP_EMBEDDED` (no sockets, files or random source;
+  `m4/stubs.c` provides a refusing `stftp_random`). `stftp_sealed_record()` is public for transports without sockets.
+* **Server leak** in the upload path fixed.
+
 ## Tests, models, fuzzing
 
 See `tests/stftp/README.md`, `tamarin/README.md`, `fuzz/README.md`, `docs/VERIFICATION.md`.
@@ -23,8 +33,8 @@ See `tests/stftp/README.md`, `tamarin/README.md`, `fuzz/README.md`, `docs/VERIFI
 | | before | after |
 |---|---|---|
 | `struct stftp_session` | 720 B | 752 B |
-| tftpd text | 102709 B | 104342 B |
-| tftp text | 93973 B | 94397 B |
+| tftpd text | 102709 B | 106185 B |
+| tftp text | 93973 B | 94693 B |
 | sender RAM | | `windowsize x (blksize + 20)` B of kept records (93 KB at 1428 x 64, 4 MB at 65464 x 64; no extra in lock-step) |
 
 Speed was not measured. All size figures of the paper (including Cortex-M4) must be taken again.

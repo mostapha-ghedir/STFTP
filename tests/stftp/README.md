@@ -23,8 +23,10 @@ project itself with `CFLAGS="-g -O1 -fsanitize=address,undefined"` to sanitize t
   forged header (block number, opcode), a record replayed into another session, 3000 replayed
   requests followed by a legitimate transfer (reports how long the service needs to recover).
 * `killtest.py`: SIGKILL of the server after the OACK, after DATA 1, after DATA 3, and before the
-  last ACK. The old destination file must survive. **Known behaviour:** a killed upload leaves
-  its temporary file `.stftp-<hex>.tmp` in the directory; it is never served under the real name.
+  last ACK (the whole process group, as a crash would). The old destination file must survive and
+  a restart must remove the leftover `.stftp-<hex>.tmp`; a second server must not touch a running
+  upload's temporary file; with only the listener killed, the worker removes its file after about
+  60-70 s (the test waits up to 150 s). The suite takes about 2 minutes.
 
 ## Not covered here
 

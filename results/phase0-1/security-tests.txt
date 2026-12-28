@@ -7,6 +7,7 @@ PASS RRQ missing, forge: no error before proof
 PASS RRQ denied, forge: no error before proof
 PASS WRQ bad directory, forge: no error before proof
 PASS error is delivered after proof
+PASS OACK length is the same for every file state and option set ( 244 244 244 244 244 244 244 244 )
 PASS rollover=1 is not acknowledged
 PASS rollover=0 is acknowledged
 PASS DATA retransmission is byte-identical
@@ -33,13 +34,24 @@ PASS 3000 replays of one recorded request sent in 0.0 s
 PASS legitimate transfer works again within 45 s of the replay flood
 PASS Python client: interoperability and protocol abuse
 PASS killed after OACK, before any DATA: destination is the old file
-     leftover files: none
+     leftover files after the kill: none
+PASS restart removes the leftover temporary files (0 before, 0 after)
 PASS killed after DATA 1: destination is the old file
-     leftover files: ['.stftp-181e348c3bc3af7b.tmp']
+     leftover files after the kill: ['.stftp-8ec7e7d25bfc0e48.tmp']
+PASS restart removes the leftover temporary files (1 before, 0 after)
 PASS killed after DATA 3: destination is the old file
-     leftover files: ['.stftp-6415e947365357e0.tmp']
+     leftover files after the kill: ['.stftp-ee20424531d80dad.tmp']
+PASS restart removes the leftover temporary files (1 before, 0 after)
 PASS killed before the final block is acknowledged: destination is the old file (or the complete new one)
-     leftover files: none
+     leftover files after the kill: ['.stftp-2552031e98b59f22.tmp']
+PASS restart removes the leftover temporary files (1 before, 0 after)
+PASS listener killed alone: the orphaned worker cleans up and the old file survives
+PASS a second server leaves the temporary file of a running upload alone
+PASS that upload still completes
 PASS after the kills, a normal upload still completes
 PASS server killed at every stage of an upload
 ALL SECURITY TESTS PASSED
+
+real	2m8.288s
+user	0m0.406s
+sys	0m0.084s

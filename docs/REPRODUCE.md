@@ -24,7 +24,7 @@ Tested on Ubuntu 24.04 (kernel 6.18), gcc 13, clang 18, Python 3.12, one core.
 
 The two shell suites start their own server on localhost ports 17070-17111 and clean up after themselves.
 
-Sanitizers: configure a second copy with
+Sanitizers (add `fast_unwind_on_malloc=0` for full leak stacks; leave `detect_leaks` at its default to check leaks): configure a second copy with
 `CFLAGS="-g -O1 -fsanitize=address,undefined" LDFLAGS="-fsanitize=address,undefined"`, run the same two
 shell suites with `ASAN_OPTIONS=detect_leaks=0 PROBE_CFLAGS="-g -fsanitize=address,undefined"`.
 
