@@ -8,7 +8,7 @@ Status after phases 0 and 1 of the plan. Evidence is in `results/`, `tamarin/log
 | Keys of a session are fresh and secret unless the PSK leaked first, or later together with an ephemeral secret | Tamarin, 6 helper lemmas | machine-checked, symbolic | |
 | First-block data forward secrecy with ephemeral compromise | Tamarin | machine-checked | first block only |
 | The first request (file name) has **no** forward secrecy; a recorded request can be replayed | Tamarin, falsified lemmas | machine-checked counterexamples | documented limits, not defects |
-| One AEAD invocation per (key, type, sequence) | Tamarin `noisetftp-records.spthy` (induction); C: `test-record.c`, fuzz-record | machine-checked + tests | modular with the key lemmas, composition argued by hand |
+| One AEAD invocation per (key, type, sequence), for DATA, ACK **and** ERROR, also when `stftp_seal()` is called directly | Tamarin `noisetftp-records.spthy` (induction); C: `test-record.c`, fuzz-record | machine-checked + tests | modular with the key lemmas, composition argued by hand; the model does not cover the C interface |
 | A block is accepted at most once, in order | Tamarin records + bounded models | machine-checked | order and authenticity for <= 3 blocks |
 | ERROR only after the client proved its keys; only authentic ERROR accepted; the OACK length does not depend on the file | Tamarin (full, records, bounded); `test-security.sh` replays, forged requests, 8-case length test | machine-checked + tests | length and timing are outside the Tamarin models |
 | Sequence recovery and the sealed-sequence window are correct | `test-seq.c`, exhaustive | exhaustive for the tested blocks | arithmetic, not the whole protocol |
@@ -18,6 +18,15 @@ Status after phases 0 and 1 of the plan. Evidence is in `results/`, `tamarin/log
 | No memory error or undefined behaviour in the tested paths | ASan/UBSan on the end-to-end and security suites, with leak detection for the end-to-end suite only; fuzzing | 140 s fuzz smoke run only | the 24 h campaign is not done; 7 small one-shot leaks remain (below) |
 
 ## Problems found, and their state
+
+0. **`stftp_seal()` could seal several different ERRORs with one nonce** (found by an external review of commit
+   `1c0b8da`; reproduced with a 20-line program: `first=27 second=27 different=yes`). `err_len` was set only by
+   `stftp_send()`, so only that path was protected. **Fixed in the interface itself:** the session remembers that an ERROR
+   was sealed (`err_sealed`) and refuses every later ERROR; `test-record.c` checks it directly (7 new checks) and
+   `fuzz-record.c` now requires the first ERROR to succeed and all later ones to fail (the corrected harness fails on the
+   old code within seconds). The Tamarin models do not cover this (they model one ERROR per session by construction).
+   Note: the sequence window is shared by DATA and ACK in one session; each side seals one kind, so this only makes
+   the interface stricter than necessary.
 
 1. **OACK length leaked file existence** (103 vs 73 bytes). **Fixed:** P2 is zero-padded to 128 bytes, the
    OACK is always 244 bytes (`test-security.sh`: eight file/option combinations, one length). Costs:

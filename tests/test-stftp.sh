@@ -39,6 +39,9 @@ roundtrip() { # name size client-options...
 
 for s in 0 511 512 513; do check "get/put $s bytes" roundtrip "s$s" $s; done
 check "get/put 40 MB, blksize 512 (block wrap)" roundtrip big 40000000 -B 512
+# 70 MB at 512 bytes is 136720 blocks: the 16-bit block number wraps twice (secure mode wraps to 0)
+check "get/put 70 MB, blksize 512, lock-step (two block wraps)" roundtrip wrap2 70000000 -B 512 -W 1
+check "get/put 70 MB, blksize 512, windowsize 64 (two block wraps)" roundtrip wrap2w 70000000 -B 512 -W 64
 for b in 512 1428 65464; do check "blksize $b" roundtrip "b$b" 200000 -B $b; done
 for w in 1 64; do check "windowsize $w" roundtrip "w$w" 2000000 -B 1428 -W $w; done
 

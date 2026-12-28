@@ -346,6 +346,7 @@ static void start_session(struct stftp_session *s, const uint8_t tx[32],
     drop_cache(s);
     s->tx_hi = s->rx_hi = s->tx_sealed = 0;
     s->err_len = 0;
+    s->err_sealed = false;
     memcpy(s->ktx, tx, 32);
     memcpy(s->krx, rx, 32);
     s->active = true;
@@ -503,14 +504,16 @@ int stftp_seal(struct stftp_session *s, const void *pkt, int len,
             !seq_unused(s, seq))
             return -1;
         seq_mark(s, seq);
-    } else if (op != OP_ERROR || s->err_len) {
-        return -1;
+    } else if (op != OP_ERROR || s->err_len || s->err_sealed) {
+        return -1;              /* one ERROR per session: its nonce (type, 0) is fixed */
     }
     record_nonce(nonce, op, seq);
     memcpy(o, in, 4);
     crypto_aead_init_ietf(&ctx, s->ktx, nonce);
     crypto_aead_write(&ctx, o + 4, o + len, o, 4, in + 4, len - 4);
     crypto_wipe(&ctx, sizeof ctx);
+    if (op == OP_ERROR)
+        s->err_sealed = true;
 #ifdef STFTP_TEST
     stftp_seals++;
 #endif

@@ -90,6 +90,32 @@ static void retransmission(void)
     stftp_end(&b);
 }
 
+static void error_nonce(void)
+{
+    static struct stftp_session a, b;
+    uint8_t e1[11] = { 0, 5, 0, 1, 'f', 'i', 'l', 'e', ' ', 'A', 0 };
+    uint8_t e2[11] = { 0, 5, 0, 1, 'f', 'i', 'l', 'e', ' ', 'B', 0 };
+    uint8_t w1[64], w2[64], plain[64];
+    unsigned long before;
+
+    /* Direct use of the record interface, without stftp_send() */
+    session(&a, 1);
+    session(&b, 1);
+    before = stftp_seals;
+    check("ERROR: first seal works", stftp_seal(&a, e1, 11, w1, sizeof w1) == 11 + STFTP_TAG);
+    check("ERROR: a second, different ERROR is refused", stftp_seal(&a, e2, 11, w2, sizeof w2) == -1);
+    check("ERROR: the same ERROR again is refused too", stftp_seal(&a, e1, 11, w2, sizeof w2) == -1);
+    check("ERROR: exactly one AEAD call", stftp_seals - before == 1);
+    check("ERROR: the sealed one opens", stftp_open(&b, w1, 11 + STFTP_TAG, plain, sizeof plain) == 11 &&
+          !memcmp(plain, e1, 11));
+    check("ERROR: DATA records are not affected", wire(&a, 3, 1, 'x', w2) > 0 && wire(&a, 3, 2, 'y', w2) > 0);
+    /* A fresh session (new keys) may send its own ERROR */
+    session(&a, 1);
+    check("ERROR: a new session can seal one", stftp_seal(&a, e2, 11, w2, sizeof w2) == 11 + STFTP_TAG);
+    stftp_end(&a);
+    stftp_end(&b);
+}
+
 static void cache_bounds(void)
 {
     static struct stftp_session a;
@@ -150,6 +176,7 @@ int main(void)
         return 2;
     retransmission();
     cache_bounds();
+    error_nonce();
     check("max_size 100 accepted", !load("100"));
     check("max_size -1 rejected", load("-1") == -1);
     check("max_size +1 rejected", load("+1") == -1);

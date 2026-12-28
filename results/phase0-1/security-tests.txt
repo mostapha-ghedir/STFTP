@@ -37,13 +37,13 @@ PASS killed after OACK, before any DATA: destination is the old file
      leftover files after the kill: none
 PASS restart removes the leftover temporary files (0 before, 0 after)
 PASS killed after DATA 1: destination is the old file
-     leftover files after the kill: ['.stftp-8ec7e7d25bfc0e48.tmp']
+     leftover files after the kill: ['.stftp-ee3409b2c90b346b.tmp']
 PASS restart removes the leftover temporary files (1 before, 0 after)
 PASS killed after DATA 3: destination is the old file
-     leftover files after the kill: ['.stftp-ee20424531d80dad.tmp']
+     leftover files after the kill: ['.stftp-83e5baf4ff1e0b45.tmp']
 PASS restart removes the leftover temporary files (1 before, 0 after)
 PASS killed before the final block is acknowledged: destination is the old file (or the complete new one)
-     leftover files after the kill: ['.stftp-2552031e98b59f22.tmp']
+     leftover files after the kill: ['.stftp-6a8d9c160d068781.tmp']
 PASS restart removes the leftover temporary files (1 before, 0 after)
 PASS listener killed alone: the orphaned worker cleans up and the old file survives
 PASS a second server leaves the temporary file of a running upload alone
@@ -52,6 +52,6 @@ PASS after the kills, a normal upload still completes
 PASS server killed at every stage of an upload
 ALL SECURITY TESTS PASSED
 
-real	2m8.288s
-user	0m0.406s
-sys	0m0.084s
+real	2m8.466s
+user	0m0.503s
+sys	0m0.136s

@@ -44,6 +44,7 @@ struct stftp_session {
     uint8_t *cache;             /* the last window of sealed records */
     size_t slot, stride;        /* record capacity and size of a slot */
     int err_len;                /* the single ERROR packet, if sent */
+    bool err_sealed;            /* an ERROR was sealed: its nonce is used */
     uint8_t err[600];
 };
 

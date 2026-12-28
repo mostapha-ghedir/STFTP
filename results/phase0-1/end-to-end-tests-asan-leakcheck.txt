@@ -3,6 +3,8 @@ PASS get/put 511 bytes
 PASS get/put 512 bytes
 PASS get/put 513 bytes
 PASS get/put 40 MB, blksize 512 (block wrap)
+PASS get/put 70 MB, blksize 512, lock-step (two block wraps)
+PASS get/put 70 MB, blksize 512, windowsize 64 (two block wraps)
 PASS blksize 512
 PASS blksize 1428
 PASS blksize 65464
@@ -17,3 +19,7 @@ PASS replayed requests do not lock the device out
 PASS at most 4 half-open workers
 PASS interrupted upload keeps the old file
 ALL TESTS PASSED
+
+real	1m4.029s
+user	0m13.143s
+sys	0m2.572s

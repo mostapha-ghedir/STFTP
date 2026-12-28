@@ -23,6 +23,8 @@ Plan item 0.5 (negative `max_size`): the parser already rejected it; a test now 
 * **m4:** `rec.c` removed; `m4/` uses `common/stftp.c` with `-DSTFTP_EMBEDDED` (no sockets, files or random source;
   `m4/stubs.c` provides a refusing `stftp_random`). `stftp_sealed_record()` is public for transports without sockets.
 * **Server leak** in the upload path fixed.
+* **`stftp_seal()` and ERROR:** one ERROR per session is now enforced by the interface, not only by `stftp_send()`.
+* **Wrap tests:** 70 MB at blksize 512 (two wraps of the 16-bit block number), lock-step and windowsize 64, both directions.
 
 ## Tests, models, fuzzing
 

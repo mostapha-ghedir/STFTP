@@ -15,6 +15,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
     uint8_t wire[2048], plain[2048], pkt[1100];
     size_t qn, rn, i = 0;
     int guard = 0;
+    int err_done[2] = { 0, 0 };         /* ERROR sealed by [side] */
 
     if (n < 4) return 0;
     fz_key(&key); fz_seed(d, n);
@@ -56,7 +57,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
         } else {                                   /* an ERROR record, at most once */
             pkt[0] = 0; pkt[1] = 5; pkt[2] = 0; pkt[3] = 1; memcpy(pkt + 4, "err\0", 4);
             k = stftp_seal(tx, pkt, 8, wire, sizeof wire);
-            REQUIRE(k == -1 || k == 8 + STFTP_TAG);
+            REQUIRE(k == (err_done[side] ? -1 : 8 + STFTP_TAG));   /* the first works, every later one is refused */
+            err_done[side] = 1;
         }
     }
     stftp_end(&cs); stftp_end(&ss);

@@ -20,7 +20,7 @@ Tested on Ubuntu 24.04 (kernel 6.18), gcc 13, clang 18, Python 3.12, one core.
     python3 gen-vectors.py | diff - vectors.txt                                     # must print nothing
     cd ../..
     bash tests/stftp/test-security.sh        # as a normal user, not root
-    bash tests/test-stftp.sh                 # as a normal user, about 35 s
+    bash tests/test-stftp.sh                 # as a normal user, about 45 s
 
 The two shell suites start their own server on localhost ports 17070-17111 and clean up after themselves.
 
