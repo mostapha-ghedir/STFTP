@@ -31,5 +31,6 @@ int tftp_set_key_file(const char *);
 
 int tftp_recvfile(int, const char *, const char *);
 int tftp_sendfile(int, const char *, const char *);
+void tftp_set_recv_abort_cleanup(void (*)(void));
 
 #endif

@@ -59,6 +59,12 @@ static char sec_peer_error[96];
 static uintmax_t timeout;
 static sigjmp_buf timeoutbuf;
 static sigjmp_buf *active_timeoutbuf = &timeoutbuf;
+static void (*recv_abort_cleanup)(void);
+
+void tftp_set_recv_abort_cleanup(void (*cleanup)(void))
+{
+    recv_abort_cleanup = cleanup;
+}
 
 struct optreq {
     unsigned int options;       /* Bitmap of options present */
@@ -751,7 +757,7 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
     xzero(xfer);
     xfer.blocksize = optack.blksize;
     xfer.windowsize = optack.window;
-    xfer.max_bytes = UINTMAX_MAX;
+    xfer.max_bytes = optack.tsize >= 0 ? (uintmax_t)optack.tsize : UINTMAX_MAX;
     xfer.context = &context;
     xfer.ops = &client_xfer_ops;
     xfer.io_context = io;
@@ -783,6 +789,11 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
         print_os_error(name, "receive", result.error);
         err = EX_OSERR;
         break;
+    case TFTP_XFER_SIZE_EXCEEDED:
+        fprintf(stderr, "%s: %s: transfer exceeds announced size\n",
+                _progname, name);
+        err = EX_PROTOCOL;
+        break;
     case TFTP_XFER_PEER_ERROR:
         print_server_error(name, result.packet, result.packet_len);
         err = EX_PROTOCOL;
@@ -792,14 +803,16 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
     }
 
     if (optack.tsize >= 0 && amount != (uintmax_t)optack.tsize) {
-        fprintf(stderr, "%s: %s: warning: expected %"PRIuMAX" bytes "
+        fprintf(stderr, "%s: %s: error: expected %"PRIuMAX" bytes "
                 "received %"PRIuMAX"\n",
                 _progname, name, (uintmax_t)optack.tsize, amount);
+        err = EX_PROTOCOL;
     }
 
   abort:
     tftp_io_stop(io);
     xdelete(datapkt);
+    xdelete(initial_reply);
     xdelete(initial_packet);
     xdelete(ack);
     xdelete(req);
@@ -1200,6 +1213,8 @@ static void timer(int sig)
 
     timeout <<= 1;
     if (timeout > copt.maxtimeout) {
+        if (recv_abort_cleanup)
+            recv_abort_cleanup();
         errno = save_errno;
         siglongjmp(toplevel, EX_TEMPFAIL);
     }

@@ -16,6 +16,9 @@
  * TFTP User Program -- Command Interface.
  */
 #include <sys/file.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <ctype.h>
 #ifdef WITH_READLINE
 #ifdef HAVE_EDITLINE_READLINE_H
@@ -89,6 +92,10 @@ static const char *const prompt = "tftp> ";
 sigjmp_buf toplevel;
 
 static void intr(int);
+static char *active_recv_tmp;
+static mode_t recv_umask;
+static void discard_active_recv_tmp(void);
+static void cleanup_active_recv_tmp(void);
 
 static void help_init(void);
 static int print_cmd_help(const char *);
@@ -395,8 +402,13 @@ int main(int argc, char *argv[])
     uintmax_t v;
 
     set_progname(argv[0]);
+    /* Save the inherited mask before any signal handler can be installed. */
+    recv_umask = umask(0);
+    umask(recv_umask);
     random_init();
     help_init();
+    if (atexit(cleanup_active_recv_tmp))
+        exit(EX_OSERR);
 
     copt.mode = MODE_DEFAULT;
 
@@ -524,10 +536,7 @@ int main(int argc, char *argv[])
     pargv = argv + optind;
     pargc = argc - optind;
 
-    /* Allow SIGINT in non-interactive mode to terminate the program */
-    if (!copt.iscmd)
-        tftp_signal(SIGINT, intr, 0);
-
+    /* SIGINT is installed after toplevel has been initialized below. */
     if (peerargc > 1) {
         /* Set peer */
         if (sigsetjmp(toplevel, 1) != 0)
@@ -561,6 +570,9 @@ int main(int argc, char *argv[])
 
         ret = sigsetjmp(toplevel, 1);
         if (!ret) {
+            /* Command-mode termination must unlink the active temporary file. */
+            tftp_signal(SIGINT, intr, 0);
+            tftp_signal(SIGTERM, intr, 0);
             ret = (*c->handler) (pargc, pargv);
             xfree(splitbuf);
         }
@@ -574,6 +586,8 @@ int main(int argc, char *argv[])
 
     if (sigsetjmp(toplevel, 1) != 0)
         (void)putchar('\n');
+    tftp_signal(SIGINT, intr, 0);
+    tftp_signal(SIGTERM, intr, 0);
     command();
 
     return 0;                   /* Never reached */
@@ -883,12 +897,83 @@ static void putusage(const char *s)
     printf("       %s file ... target (when already connected)\n", s);
 }
 
+/* Unlink only: this function can be called from a signal handler. */
+static void discard_active_recv_tmp(void)
+{
+    if (active_recv_tmp)
+        (void)unlink(active_recv_tmp);
+}
+
+static void cleanup_active_recv_tmp(void)
+{
+    discard_active_recv_tmp();
+    free(active_recv_tmp);
+    active_recv_tmp = NULL;
+}
+
+/*
+ * Receive into a sibling temporary file.  The destination is replaced only
+ * after a complete, successful transfer, so an ERROR or timeout cannot destroy
+ * an existing file or leave a partial download behind.
+ */
+static int recv_to_destination(const char *destination, const char *source)
+{
+    char *tmp = NULL;
+    int fd, result, saved_errno;
+
+    if (active_recv_tmp)
+        cleanup_active_recv_tmp();
+
+    xasprintf(&tmp, "%s.tmp.XXXXXX", destination);
+    fd = mkstemp(tmp);
+    if (fd < 0) {
+        fprintf(stderr, "%s: %s: %s\n", _progname, tmp, strerror(errno));
+        free(tmp);
+        return EX_OSERR;
+    }
+
+    /* Publish the pathname before any operation that can be interrupted. */
+    active_recv_tmp = tmp;
+
+    /* mkstemp() uses 0600; retain the usual open(..., 0666) umask semantics. */
+    if (fchmod(fd, 0666 & ~recv_umask) < 0) {
+        saved_errno = errno;
+        close(fd);
+        unlink(tmp);
+        active_recv_tmp = NULL;
+        fprintf(stderr, "%s: %s: %s\n", _progname, tmp,
+                strerror(saved_errno));
+        free(tmp);
+        return EX_OSERR;
+    }
+
+    tftp_set_recv_abort_cleanup(discard_active_recv_tmp);
+    result = tftp_recvfile(fd, source, copt.mode->m_mode);
+    tftp_set_recv_abort_cleanup(NULL);
+
+    if (result == 0) {
+        if (rename(tmp, destination) == 0) {
+            active_recv_tmp = NULL;
+            free(tmp);
+            return 0;
+        }
+        saved_errno = errno;
+        result = EX_OSERR;
+        fprintf(stderr, "%s: %s: %s\n", _progname, destination,
+                strerror(saved_errno));
+    }
+
+    discard_active_recv_tmp();
+    active_recv_tmp = NULL;
+    free(tmp);
+    return result;
+}
+
 /*
  * Receive file(s).
  */
 static int getfiles(int argc, char *argv[], const char *local_directory)
 {
-    int fd;
     int n, err, result;
     char *cp;
     char *src;
@@ -932,16 +1017,10 @@ static int getfiles(int argc, char *argv[], const char *local_directory)
         if (!local_directory &&
             (argc < 3 || (argc == 3 && !is_directory(argv[2])))) {
             cp = argc == 3 ? argv[2] : tail(src);
-            fd = open(cp, O_WRONLY | O_CREAT | O_TRUNC | copt.mode->m_openflags,
-                      0666);
-            if (fd < 0) {
-                fprintf(stderr, "%s: %s: %s\n", _progname, cp, strerror(errno));
-                return EX_OSERR;
-            }
             if (copt.verbose)
                 printf("getting from %s:%s to %s [%s]\n",
                        serv.host, src, cp, copt.mode->m_mode);
-            err = tftp_recvfile(fd, src, copt.mode->m_mode);
+            err = recv_to_destination(cp, src);
             break;
         }
         if (local_directory) {
@@ -952,20 +1031,10 @@ static int getfiles(int argc, char *argv[], const char *local_directory)
         } else {
             cp = tail(src);     /* new .. jdg */
         }
-        fd = open(cp, O_WRONLY | O_CREAT | O_TRUNC | copt.mode->m_openflags,
-                  0666);
-        if (fd < 0) {
-            fprintf(stderr, "%s: %s: %s\n", _progname, cp, strerror(errno));
-            if (!err)
-                err = EX_OSERR;
-            if (local_directory)
-                free(cp);
-            continue;
-        }
         if (copt.verbose)
             printf("getting from %s:%s to %s [%s]\n",
                    serv.host, src, cp, copt.mode->m_mode);
-        result = tftp_recvfile(fd, src, copt.mode->m_mode);
+        result = recv_to_destination(cp, src);
         if (!err)
             err = result;
         if (local_directory)
@@ -1178,6 +1247,7 @@ static void intr(int sig)
 
     alarm(0);
     tftp_signal(SIGALRM, SIG_DFL, 0);
+    discard_active_recv_tmp();
     if (sig == SIGALRM)
         err = EX_TEMPFAIL;
     else
@@ -1210,6 +1280,8 @@ static void command(void)
     const char *errtype;
 
     for (;;) {
+        /* Also clean up after a timeout that jumped out of a transfer. */
+        cleanup_active_recv_tmp();
 #ifdef WITH_READLINE
         if (line) {
             free(line);

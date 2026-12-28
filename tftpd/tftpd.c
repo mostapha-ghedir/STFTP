@@ -161,7 +161,12 @@ static FILE *file;
 #include "stftpd.h"
 
 static struct stftp_keytab sec_keys;
+static int *sec_root_fds;       /* pinned device roots, parallel to sec_keys */
+static size_t sec_root_count;
+static int sec_root_fd = -1;    /* selected root in this worker */
 static bool sec_required;       /* --key-file given: no plain TFTP */
+static int sec_roots_open(void);
+static void sec_roots_clear(void);
 static void sec_clean_stale(void);
 static bool sec_pending;        /* request verified, OACK not yet built */
 static bool sec_is_write;       /* the request was a WRQ */
@@ -170,6 +175,10 @@ static struct stftp_hs sec_hs;
 static struct stftp_key sec_dev; /* the authenticated device */
 static uint8_t sec_p1[STFTP_MAX_P1 + 1];    /* the authenticated request */
 static size_t sec_p1len;
+static sigjmp_buf sec_half_open_buf;
+static volatile sig_atomic_t sec_half_open_armed;
+
+static void sec_half_open_alarm(int);
 
 static bool sec_screen(const struct tftphdr *, int, int,
                        const union sock_addr *);
@@ -262,6 +271,16 @@ static void handle_reload(int sig)
     reload_signal = sig;
     pollset_notify_signal(sig);
 }
+
+#ifdef HAVE_STFTP
+/* Bound only the unauthenticated half-open phase of a secure worker. */
+static void sec_half_open_alarm(int sig)
+{
+    (void)sig;
+    if (sec_half_open_armed)
+        siglongjmp(sec_half_open_buf, 1);
+}
+#endif
 
 /* Handle timeout signal or timeout event */
 static void timer(int sig)
@@ -863,17 +882,25 @@ int main(int argc, char **argv)
             parse_logformat(optarg);
             break;
 #ifdef HAVE_STFTP
-        case OPT_KEY_FILE:
-            /* Loaded here: before any chdir, chroot or privilege drop */
+        case OPT_KEY_FILE: {
+            int saved_errno;
+
+            /* Load keys and pin their roots before chdir/chroot/privilege drop. */
+            sec_roots_clear();
             stftp_free_keys(&sec_keys);
-            if (stftp_load_keys(optarg, &sec_keys) ||
+            if (stftp_load_keys(optarg, &sec_keys) || sec_roots_open() ||
                 stftpd_slots_init(sec_keys.count)) {
+                saved_errno = errno;
+                sec_roots_clear();
+                stftp_free_keys(&sec_keys);
+                errno = saved_errno;
                 tftpd_log(LOG_ERR, "cannot load key file %s: %s",
                           optarg, strerror(errno));
                 exit(EX_NOINPUT);
             }
             sec_required = true;
             break;
+        }
 #endif
         case OPT_LOGFILE:
             if (!*optarg) {
@@ -1327,6 +1354,10 @@ int main(int argc, char **argv)
             abort();            /* It should not be possible to get here */
         }
 
+#ifdef HAVE_STFTP
+        if (sec_required)
+            stftpd_slot_parent(pid);
+#endif
         random_post_fork_parent();
 #ifdef HAVE_STFTP
         stftp_wipe(&sec_hs, sizeof sec_hs);
@@ -1338,6 +1369,20 @@ int main(int argc, char **argv)
 noreturn static void run_worker(struct tftphdr *tp, int n)
 {
     /* Child process: handle the actual request here */
+#ifdef HAVE_STFTP
+    if (sec_required) {
+        if (stftpd_slot_child_sync())
+            exit(0);            /* listener exited or evicted this reservation */
+        if (sigsetjmp(sec_half_open_buf, 1)) {
+            sec_half_open_armed = 0;
+            alarm(0);
+            exit(0);            /* atexit handlers close files and release slot */
+        }
+        set_signal(SIGALRM, sec_half_open_alarm, 0);
+        sec_half_open_armed = 1;
+        alarm(STFTPD_HALF_OPEN);
+    }
+#endif
     post_fork();
     random_post_fork_child();
 
@@ -2963,7 +3008,10 @@ static bool sec_screen(const struct tftphdr *tp, int size, int fd,
         return false;
     }
     sec_key_index = k - sec_keys.keys;
-    stftpd_slot_reserve(sec_key_index);
+    if (stftpd_slot_reserve(sec_key_index)) {
+        sec_log_reject("half-open slot limit");
+        return false;
+    }
     return true;
 }
 
@@ -2971,9 +3019,20 @@ static bool sec_screen(const struct tftphdr *tp, int size, int fd,
 static void sec_accept(void)
 {
     const struct stftp_key *k = &sec_keys.keys[sec_key_index];
+    size_t i;
 
     if (stftpd_slot_register())
         exit(0);                /* evicted by a newer request */
+    if (sec_key_index >= sec_root_count || !sec_root_fds ||
+        sec_root_fds[sec_key_index] < 0 ||
+        (sec_root_fd = dup(sec_root_fds[sec_key_index])) < 0)
+        exit(0);
+    /* Keep only this worker's duplicate; the listener retains the others. */
+    for (i = 0; i < sec_root_count; i++) {
+        if (sec_root_fds[i] >= 0)
+            close(sec_root_fds[i]);
+        sec_root_fds[i] = -1;
+    }
 
     atexit(sec_cleanup);
     /* Validate the peer's X25519 key in the worker, before any file open.
@@ -3016,6 +3075,9 @@ static struct tftphdr *sec_oack(const uint8_t *p2, size_t p2len,
 
 static void sec_proven(void)
 {
+    /* The half-open deadline must not kill an established long transfer. */
+    sec_half_open_armed = 0;
+    alarm(0);
     stftpd_slot_release();
     maxtimeout = sec_saved_maxtimeout;
     timeout = rexmtval;
@@ -3100,19 +3162,10 @@ static char up_tmp[64];
 static mode_t up_mode;
 static bool up_exists, up_created;
 
-static int sec_open_dir(const char *path)
+static int sec_open_dir(void)
 {
-#if WITH_JAIL
-    struct open_how how;
-
-    memset(&how, 0, sizeof how);
-    how.flags = O_DIRECTORY | O_PATH;
-    if (jail_root != AT_FDCWD)
-        how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
-    return openat2(jail_root, path, &how, sizeof how);
-#else
-    return open(path, O_RDONLY | O_DIRECTORY);
-#endif
+    /* Never resolve the configured root pathname again in a worker. */
+    return dup(sec_root_fd);
 }
 
 /* One path component at a time, following no symbolic link at all */
@@ -3148,7 +3201,7 @@ static int sec_walk(int dir, const char *rel, int flags)
  */
 static int sec_open_beneath(const char *rel, int flags)
 {
-    int dir = sec_open_dir(sec_dev.dir);
+    int dir = sec_open_dir();
     int fd = -1, err;
 
     if (dir < 0)
@@ -3279,14 +3332,74 @@ static void sec_clean_dir(int dfd, int depth, unsigned long *removed)
     closedir(d);
 }
 
+/* Open a device root once, before chroot or any later pathname replacement. */
+static int sec_open_root(const char *path)
+{
+#if defined(SEC_HAVE_OPENAT2) && defined(RESOLVE_NO_SYMLINKS) && \
+    defined(RESOLVE_NO_MAGICLINKS)
+    struct open_how how;
+    int fd;
+
+    memset(&how, 0, sizeof how);
+    how.flags = O_RDONLY | O_DIRECTORY;
+    how.resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    fd = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof how);
+    if (fd >= 0 || (errno != ENOSYS && errno != EINVAL))
+        return fd;
+#endif
+    return open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+}
+
+static void sec_roots_clear(void)
+{
+    size_t i;
+
+    if (sec_root_fds) {
+        for (i = 0; i < sec_root_count; i++)
+            if (sec_root_fds[i] >= 0)
+                close(sec_root_fds[i]);
+        free(sec_root_fds);
+    }
+    sec_root_fds = NULL;
+    sec_root_count = 0;
+}
+
+static int sec_roots_open(void)
+{
+    int *fds;
+    size_t i;
+
+    if (!sec_keys.count)
+        return -1;
+    fds = calloc(sec_keys.count, sizeof *fds);
+    if (!fds)
+        return -1;
+    for (i = 0; i < sec_keys.count; i++) {
+        fds[i] = sec_open_root(sec_keys.keys[i].dir);
+        if (fds[i] < 0) {
+            size_t j;
+
+            for (j = 0; j < i; j++)
+                close(fds[j]);
+            free(fds);
+            return -1;
+        }
+    }
+    sec_root_fds = fds;
+    sec_root_count = sec_keys.count;
+    return 0;
+}
+
 static void sec_clean_stale(void)
 {
     size_t i;
 
     for (i = 0; i < sec_keys.count; i++) {
         unsigned long removed = 0;
-        int fd = open(sec_keys.keys[i].dir, O_RDONLY | O_DIRECTORY);
+        int fd = -1;
 
+        if (sec_root_fds && i < sec_root_count)
+            fd = dup(sec_root_fds[i]);
         if (fd < 0)
             continue;
         sec_clean_dir(fd, 8, &removed);
