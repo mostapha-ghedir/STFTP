@@ -1961,9 +1961,14 @@ static size_t build_oack(struct tftphdr **tpp)
     struct tftphdr *tp;
     char *p;
     size_t bufsize = 0;
+#ifdef HAVE_STFTP
+    size_t p2size = 0;
+#endif
 
     ARRAY_FOREACH(po, protocol_options) {
         if (opt_granted(po)) {
+            size_t need;
+
             switch (po->otype) {
             case POT_UINT:
                 /* Update the option data buffer */
@@ -1973,7 +1978,23 @@ static size_t build_oack(struct tftphdr **tpp)
             default:
                 break;
             }
-            bufsize += po->nsize + po->dsize;
+            need = (size_t)po->nsize + po->dsize;
+#ifdef HAVE_STFTP
+            /* stftp_server_reply() pads P2 to STFTP_P2_PAD bytes and
+             * refuses a larger logical P2.  Do not let an oversized option
+             * make the existing-file path fail while the missing-file path
+             * still sends an OACK: that would reveal file existence before
+             * the client proves the session keys.  Refuse options which do
+             * not fit and keep every secure OACK at the fixed wire length. */
+            if (sec_required && need > STFTP_P2_PAD - p2size) {
+                po->flags &= ~POF_ACK;
+                xdelete(po->str);
+                po->dsize = 0;
+                continue;
+            }
+            p2size += need;
+#endif
+            bufsize += need;
         } else {
             /* This option was never granted, so no need to carry its data */
             xdelete(po->str);

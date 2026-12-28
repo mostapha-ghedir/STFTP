@@ -1,5 +1,6 @@
 /* Retransmission, nonce and key file checks. Built with -DSTFTP_TEST. */
 #include "config.h"
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -152,6 +153,51 @@ static void cache_bounds(void)
     (void)out; (void)ack;
 }
 
+static void cache_api_bounds(void)
+{
+    static struct stftp_session a;
+    uint8_t pkt[100] = { 0, 3, 0, 1 };
+    uint8_t out[128];
+    const uint8_t *first, *again;
+    int n;
+
+    stftp_end(&a);
+    a.active = true;
+    a.window = 1;
+    first = stftp_sealed_record(&a, pkt, sizeof pkt, &n);
+    check("direct sealed record accepted",
+          first && n == (int)sizeof pkt + STFTP_TAG);
+
+    /* The public structure is writable.  A window change must not make the
+     * cache index or its eventual wipe use a different allocation size. */
+    a.window = 64;
+    pkt[3] = 2;
+    check("window change after cache allocation is refused",
+          stftp_sealed_record(&a, pkt, sizeof pkt, &n) == NULL);
+    a.window = 1;
+    pkt[3] = 1;
+    again = stftp_sealed_record(&a, pkt, sizeof pkt, &n);
+    check("cached record survives refused window change",
+          first && again && n == (int)sizeof pkt + STFTP_TAG &&
+          !memcmp(again, first, n));
+    a.window = 64;
+    stftp_end(&a);               /* regression: wipe the one-slot allocation */
+
+    a.active = true;
+    a.window = STFTP_MAX_WINDOW + 1;
+    pkt[3] = 1;
+    check("direct record refuses window above limit",
+          stftp_sealed_record(&a, pkt, sizeof pkt, &n) == NULL);
+    a.window = 1;
+    check("oversized receive reservation is refused",
+          stftp_reserve(&a, SIZE_MAX) == -1);
+    check("seal length overflow is refused",
+          stftp_seal(&a, pkt, INT_MAX, out, sizeof out) == -1);
+    check("open negative length is refused",
+          stftp_open(&a, pkt, INT_MIN, out, sizeof out) == -1);
+    stftp_end(&a);
+}
+
 static int load(const char *size)
 {
     static const char path[] = "test-record.keys";
@@ -176,6 +222,7 @@ int main(void)
         return 2;
     retransmission();
     cache_bounds();
+    cache_api_bounds();
     error_nonce();
     check("max_size 100 accepted", !load("100"));
     check("max_size -1 rejected", load("-1") == -1);

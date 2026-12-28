@@ -45,6 +45,24 @@ done
 out="$lens"
 check "OACK length is the same for every file state and option set ($lens )" \
     '[ "$(echo $lens | tr " " "\n" | sort -u | wc -l)" = 1 ] && [ -n "$(echo $lens)" ]'
+
+# A logical P2 larger than STFTP_P2_PAD used to make an existing-file
+# request fail while a missing-file request still received an OACK.  Check
+# both sides of that boundary and the largest accepted request cookie.
+cookie_lens=
+for n in 120 121 255; do
+    cookie=$(printf '%*s' "$n" '' | tr ' ' c)
+    for f in exists missing denied; do
+        out=$(probe rrq silent "$f" cookie "$cookie")
+        len=$(sed -n 's/^OACK len=\([0-9]*\).*/\1/p' <<<"$out" | head -1)
+        cookie_lens="$cookie_lens $len"
+        check "OACK returned for cookie $n, $f" '[ -n "$len" ]'
+    done
+done
+out="$cookie_lens"
+check "OACK length is fixed for boundary cookies ($cookie_lens )" \
+    '[ "$(echo $cookie_lens | tr " " "\n" | sort -u | wc -l)" = 1 ] && [ -n "$(echo $cookie_lens)" ]'
+
 out=$(probe rrq silent exists rollover 1)
 check "rollover=1 is not acknowledged" 'grep -q OACK <<<"$out" && ! grep -q rollover <<<"$out"'
 out=$(probe rrq silent exists rollover 0)

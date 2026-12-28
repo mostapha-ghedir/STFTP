@@ -43,6 +43,8 @@ struct stftp_session {
     unsigned int window;        /* negotiated windowsize; 0 means 1 */
     uint8_t *cache;             /* the last window of sealed records */
     size_t slot, stride;        /* record capacity and size of a slot */
+    size_t cache_size;          /* allocated cache bytes, for secure wiping */
+    unsigned int cache_window;  /* slots actually allocated in cache */
     int err_len;                /* the single ERROR packet, if sent */
     bool err_sealed;            /* an ERROR was sealed: its nonce is used */
     uint8_t err[600];

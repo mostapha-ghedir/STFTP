@@ -1,6 +1,7 @@
 #include "config.h"
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef STFTP_EMBEDDED
@@ -333,10 +334,16 @@ int stftp_client_request(struct stftp_hs *hs, const uint8_t kid[8],
 static void drop_cache(struct stftp_session *s)
 {
     if (s->cache) {
-        crypto_wipe(s->cache, (s->window ? s->window : 1) * s->stride);
+        /* The window is negotiated state, not the allocation size.  Use the
+         * size recorded when the cache was allocated: callers may change
+         * s->window between records or before stftp_end(). */
+        crypto_wipe(s->cache, s->cache_size);
         free(s->cache);
         s->cache = NULL;
     }
+    s->cache_size = 0;
+    s->cache_window = 0;
+    s->slot = s->stride = 0;
 }
 
 static void start_session(struct stftp_session *s, const uint8_t tx[32],
@@ -496,7 +503,9 @@ int stftp_seal(struct stftp_session *s, const void *pkt, int len,
     uint64_t seq = 0;
     uint16_t op;
 
-    if (!s->active || len < 4 || len + STFTP_TAG > outsize)
+    if (!s || !s->active || !pkt || !out || len < 4 ||
+        outsize < STFTP_TAG || len > INT_MAX - STFTP_TAG ||
+        len + STFTP_TAG > outsize)
         return -1;
     op = (in[0] << 8) | in[1];
     if (op == OP_DATA || op == OP_ACK) {
@@ -528,9 +537,13 @@ int stftp_open(struct stftp_session *s, const void *pkt, int len,
     crypto_aead_ctx ctx;
     uint64_t seq = 0;
     uint16_t op;
-    int plen = len - STFTP_TAG, rv;
+    int plen, rv;
 
-    if (!s->active || plen < 4 || plen > outsize)
+    if (!s || !s->active || !pkt || !out || len < 4 + STFTP_TAG ||
+        outsize < 0)
+        return -1;
+    plen = len - STFTP_TAG;
+    if (plen > outsize)
         return -1;
     op = (in[0] << 8) | in[1];
     if (op == OP_DATA || op == OP_ACK) {
@@ -567,27 +580,44 @@ struct record {
 const uint8_t *stftp_sealed_record(struct stftp_session *s,
                                    const uint8_t *pkt, int len, int *n)
 {
-    unsigned int window = s->window ? s->window : 1;
+    unsigned int window;
     struct record *r;
     uint64_t seq;
 
-    if (len < 4 || seq_recover(s->tx_hi, (pkt[2] << 8) | pkt[3], &seq))
+    if (!s || !s->active || !n || !pkt || len < 4 ||
+        len > INT_MAX - STFTP_TAG)
+        return NULL;
+    window = s->window ? s->window : 1;
+    if (window > STFTP_MAX_WINDOW || pkt[0] != 0 ||
+        (pkt[1] != OP_DATA && pkt[1] != OP_ACK) ||
+        (s->cache && (!s->cache_window || window != s->cache_window)))
+        return NULL;          /* a cache layout cannot change mid-session */
+    if (seq_recover(s->tx_hi, (pkt[2] << 8) | pkt[3], &seq))
         return NULL;
     if (!s->cache) {
-        size_t stride = (sizeof *r + len + STFTP_TAG + 7) & ~(size_t)7;
+        size_t stride, bytes;
 
+        if ((size_t)len > SIZE_MAX - sizeof *r - STFTP_TAG - 7)
+            return NULL;
+        stride = (sizeof *r + (size_t)len + STFTP_TAG + 7) & ~(size_t)7;
+        if (stride < sizeof *r || stride - sizeof *r > INT_MAX ||
+            stride > SIZE_MAX / window)
+            return NULL;
+        bytes = window * stride;
         s->cache = calloc(window, stride);
         if (!s->cache)
             return NULL;
+        s->cache_size = bytes;
+        s->cache_window = window;
         s->stride = stride;
         s->slot = stride - sizeof *r;
     }
-    r = (struct record *)(s->cache + (seq % window) * s->stride);
+    r = (struct record *)(s->cache + (seq % s->cache_window) * s->stride);
     if (!r->len || r->seq != seq || r->data[1] != pkt[1]) {
         int sealed;
 
         r->len = 0;
-        sealed = stftp_seal(s, pkt, len, r->data, s->slot);
+        sealed = stftp_seal(s, pkt, len, r->data, (int)s->slot);
         if (sealed < 0)
             return NULL;
         r->seq = seq;
@@ -604,6 +634,10 @@ int stftp_send(struct stftp_session *s, int fd, const void *pkt, int len,
     const uint8_t *p = pkt;
     int n = len;
 
+    if (!s || !pkt || len < 0) {
+        errno = EINVAL;
+        return -1;
+    }
     if (s->active) {
         if (len >= 4 && !p[0] && p[1] == OP_ERROR) {
             if (!s->err_len) {  /* never a second distinct ERROR */
@@ -637,11 +671,21 @@ refused:
 
 int stftp_reserve(struct stftp_session *s, size_t blksize)
 {
-    size_t cap = (blksize > MIN_BLOCK ? blksize : MIN_BLOCK) + 4 + STFTP_TAG;
+    unsigned int window;
+    size_t base, cap;
     uint8_t *rx;
 
-    if (s->window > STFTP_MAX_WINDOW)
-        return -1;              /* the kept records are bounded by this */
+    if (!s)
+        return -1;
+    window = s->window ? s->window : 1;
+    if (window > STFTP_MAX_WINDOW ||
+        (s->cache && (!s->cache_window || window != s->cache_window)) ||
+        (s->cap && !s->rx) || (!s->cap && s->rx))
+        return -1;
+    base = blksize > MIN_BLOCK ? blksize : MIN_BLOCK;
+    if (base > SIZE_MAX - (4 + STFTP_TAG))
+        return -1;
+    cap = base + 4 + STFTP_TAG;
     if (cap <= s->cap)
         return 0;
     rx = malloc(cap);
@@ -658,9 +702,12 @@ int stftp_reserve(struct stftp_session *s, size_t blksize)
 
 void stftp_end(struct stftp_session *s)
 {
+    if (!s)
+        return;
     drop_cache(s);
-    if (s->cap) {
-        crypto_wipe(s->rx, s->cap);
+    if (s->rx) {
+        if (s->cap)
+            crypto_wipe(s->rx, s->cap);
         free(s->rx);
     }
     crypto_wipe(s, sizeof *s);
@@ -671,7 +718,8 @@ int stftp_deliver(struct stftp_session *s, int len, void *out, int outsize)
 {
     int n;
 
-    if (len < 0 || (size_t)len > s->cap)
+    if (!s || !out || outsize < 0 || !s->rx || len < 0 ||
+        (size_t)len > s->cap)
         return -1;
     n = stftp_open(s, s->rx, len, s->rx, s->cap);
     if (n < 0)
