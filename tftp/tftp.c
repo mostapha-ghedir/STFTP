@@ -614,6 +614,7 @@ int tftp_sendfile(int fd, const char *name, const char *mode)
  */
 int tftp_recvfile(int fd, const char *name, const char *mode)
 {
+    bool strict_tsize = false;
     union sock_addr from;
     FILE * volatile file = NULL;
     struct tftp_io * volatile io = NULL;
@@ -757,7 +758,12 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
     xzero(xfer);
     xfer.blocksize = optack.blksize;
     xfer.windowsize = optack.window;
-    xfer.max_bytes = optack.tsize >= 0 ? (uintmax_t)optack.tsize : UINTMAX_MAX;
+    /*
+     * The announced size is binding in octet mode only: in netascii it may
+     * differ from what is sent, and some servers answer 0 for "unknown".
+     */
+    strict_tsize = optack.tsize > 0 && !strcmp(mode, "octet");
+    xfer.max_bytes = strict_tsize ? (uintmax_t)optack.tsize : UINTMAX_MAX;
     xfer.context = &context;
     xfer.ops = &client_xfer_ops;
     xfer.io_context = io;
@@ -803,10 +809,12 @@ int tftp_recvfile(int fd, const char *name, const char *mode)
     }
 
     if (optack.tsize >= 0 && amount != (uintmax_t)optack.tsize) {
-        fprintf(stderr, "%s: %s: error: expected %"PRIuMAX" bytes "
+        fprintf(stderr, "%s: %s: %s: expected %"PRIuMAX" bytes "
                 "received %"PRIuMAX"\n",
-                _progname, name, (uintmax_t)optack.tsize, amount);
-        err = EX_PROTOCOL;
+                _progname, name, strict_tsize ? "error" : "warning",
+                (uintmax_t)optack.tsize, amount);
+        if (strict_tsize)
+            err = EX_PROTOCOL;
     }
 
   abort:

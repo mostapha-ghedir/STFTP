@@ -159,6 +159,7 @@ static FILE *file;
 #ifdef HAVE_STFTP
 #include "common/stftp.h"
 #include "stftpd.h"
+#include <sys/resource.h>
 
 static struct stftp_keytab sec_keys;
 static int *sec_root_fds;       /* pinned device roots, parallel to sec_keys */
@@ -166,6 +167,7 @@ static size_t sec_root_count;
 static int sec_root_fd = -1;    /* selected root in this worker */
 static bool sec_required;       /* --key-file given: no plain TFTP */
 static int sec_roots_open(void);
+static void sec_raise_fd_limit(void);
 static void sec_roots_clear(void);
 static void sec_clean_stale(void);
 static bool sec_pending;        /* request verified, OACK not yet built */
@@ -175,7 +177,6 @@ static struct stftp_hs sec_hs;
 static struct stftp_key sec_dev; /* the authenticated device */
 static uint8_t sec_p1[STFTP_MAX_P1 + 1];    /* the authenticated request */
 static size_t sec_p1len;
-static sigjmp_buf sec_half_open_buf;
 static volatile sig_atomic_t sec_half_open_armed;
 
 static void sec_half_open_alarm(int);
@@ -277,8 +278,10 @@ static void handle_reload(int sig)
 static void sec_half_open_alarm(int sig)
 {
     (void)sig;
+    /* Nothing is created on disk before the client is proven, and an
+     * unreleased slot simply expires: ending here is safe. */
     if (sec_half_open_armed)
-        siglongjmp(sec_half_open_buf, 1);
+        _exit(0);
 }
 #endif
 
@@ -888,6 +891,7 @@ int main(int argc, char **argv)
             /* Load keys and pin their roots before chdir/chroot/privilege drop. */
             sec_roots_clear();
             stftp_free_keys(&sec_keys);
+            sec_raise_fd_limit();
             if (stftp_load_keys(optarg, &sec_keys) || sec_roots_open() ||
                 stftpd_slots_init(sec_keys.count)) {
                 saved_errno = errno;
@@ -1373,11 +1377,6 @@ noreturn static void run_worker(struct tftphdr *tp, int n)
     if (sec_required) {
         if (stftpd_slot_child_sync())
             exit(0);            /* listener exited or evicted this reservation */
-        if (sigsetjmp(sec_half_open_buf, 1)) {
-            sec_half_open_armed = 0;
-            alarm(0);
-            exit(0);            /* atexit handlers close files and release slot */
-        }
         set_signal(SIGALRM, sec_half_open_alarm, 0);
         sec_half_open_armed = 1;
         alarm(STFTPD_HALF_OPEN);
@@ -3270,6 +3269,10 @@ static int sec_check_upload(const char *filename, int mode,
             *errmsg = "File must have global write permissions";
             return EACCESS;
         }
+        /* rename() only needs a writable directory: check the file itself,
+         * as open() would, so that --permissive cannot replace it */
+        if (faccessat(up_dir, up_name, W_OK, AT_EACCESS))
+            return -errno;
         up_exists = true;
         up_mode = st.st_mode & 0777;
     } else if (errno != ENOENT || !dopt.cancreate) {
@@ -3362,6 +3365,17 @@ static void sec_roots_clear(void)
     }
     sec_root_fds = NULL;
     sec_root_count = 0;
+}
+
+/* The listener keeps a root per key and a pidfd per half-open slot */
+static void sec_raise_fd_limit(void)
+{
+    struct rlimit rl;
+
+    if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < rl.rlim_max) {
+        rl.rlim_cur = rl.rlim_max;
+        (void)setrlimit(RLIMIT_NOFILE, &rl);
+    }
 }
 
 static int sec_roots_open(void)

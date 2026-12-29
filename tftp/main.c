@@ -916,27 +916,74 @@ static void cleanup_active_recv_tmp(void)
  * after a complete, successful transfer, so an ERROR or timeout cannot destroy
  * an existing file or leave a partial download behind.
  */
+/* The original behaviour: write into the destination itself. */
+static int recv_in_place(const char *destination, const char *source)
+{
+    int fd = open(destination,
+                  O_WRONLY | O_CREAT | O_TRUNC | copt.mode->m_openflags, 0666);
+
+    if (fd < 0) {
+        fprintf(stderr, "%s: %s: %s\n", _progname, destination,
+                strerror(errno));
+        return EX_OSERR;
+    }
+    return tftp_recvfile(fd, source, copt.mode->m_mode);
+}
+
 static int recv_to_destination(const char *destination, const char *source)
 {
     char *tmp = NULL;
+    struct stat st;
+    bool exists;
     int fd, result, saved_errno;
 
     if (active_recv_tmp)
         cleanup_active_recv_tmp();
 
+    /*
+     * Replacing by rename() would turn a symbolic link, device or FIFO into
+     * a regular file and would detach other hard links: write into those.
+     */
+    exists = !lstat(destination, &st);
+    if (!exists && errno != ENOENT)
+        return recv_in_place(destination, source);   /* reports the error */
+    if (exists && (!S_ISREG(st.st_mode) || st.st_nlink > 1))
+        return recv_in_place(destination, source);
+    /* A file we may not write must not be replaced through its directory */
+    if (exists && access(destination, W_OK))
+        return recv_in_place(destination, source);   /* reports the error */
+
     xasprintf(&tmp, "%s.tmp.XXXXXX", destination);
     fd = mkstemp(tmp);
     if (fd < 0) {
-        fprintf(stderr, "%s: %s: %s\n", _progname, tmp, strerror(errno));
+        saved_errno = errno;
         free(tmp);
+        /* Directory not writable, or no room for the suffix in the name */
+        if (saved_errno == EACCES || saved_errno == EPERM ||
+            saved_errno == ENAMETOOLONG)
+            return recv_in_place(destination, source);
+        fprintf(stderr, "%s: %s: %s\n", _progname, destination,
+                strerror(saved_errno));
         return EX_OSERR;
     }
 
     /* Publish the pathname before any operation that can be interrupted. */
     active_recv_tmp = tmp;
 
-    /* mkstemp() uses 0600; retain the usual open(..., 0666) umask semantics. */
-    if (fchmod(fd, 0666 & ~recv_umask) < 0) {
+    /*
+     * mkstemp() uses 0600.  An existing file keeps its owner and permissions;
+     * a new one gets the usual open(..., 0666) and umask result.  If the owner
+     * cannot be kept, write into the existing file instead.
+     */
+    if (exists && (st.st_uid != geteuid() || st.st_gid != getegid()) &&
+        fchown(fd, st.st_uid, st.st_gid) < 0) {
+        close(fd);
+        unlink(tmp);
+        active_recv_tmp = NULL;
+        free(tmp);
+        return recv_in_place(destination, source);
+    }
+    if (fchmod(fd, exists ? st.st_mode & 0777 : 0666 & ~recv_umask) < 0) {
         saved_errno = errno;
         close(fd);
         unlink(tmp);
@@ -1248,6 +1295,12 @@ static void intr(int sig)
     alarm(0);
     tftp_signal(SIGALRM, SIG_DFL, 0);
     discard_active_recv_tmp();
+    if (sig == SIGTERM) {
+        /* Terminate, also at the interactive prompt */
+        tftp_signal(SIGTERM, SIG_DFL, 0);
+        raise(SIGTERM);
+        return;
+    }
     if (sig == SIGALRM)
         err = EX_TEMPFAIL;
     else
