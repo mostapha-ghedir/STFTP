@@ -1,4 +1,0 @@
-sec existing    req=103B replies=4 bytes=976 factor=9.48  [(0, 'OACK', 244, ''), (1, 'OACK', 244, ''), (3, 'OACK', 244, ''), (7, 'OACK', 244, '')]
-sec missing     req=110B replies=4 bytes=976 factor=8.87  [(0, 'OACK', 244, ''), (1, 'OACK', 244, ''), (3, 'OACK', 244, ''), (7, 'OACK', 244, '')]
-sec denied      req=107B replies=4 bytes=976 factor=9.12  [(0, 'OACK', 244, ''), (1, 'OACK', 244, ''), (3, 'OACK', 244, ''), (7, 'OACK', 244, '')]
-plain existing  req=10B replies=6 bytes=3096 factor=309.60  [(0, 'DATA', 516, ''), (1, 'DATA', 516, ''), (3, 'DATA', 516, ''), (7, 'DATA', 516, ''), (15, 'DATA', 516, ''), (31, 'DATA', 516, '')]

@@ -1,2 +1,0 @@
-asan+leak e2e: ALL TESTS PASSED; leak reports: 7 (159-516 B each, see docs/VERIFICATION.md)
-security-tests-asan.txt and the earlier ASan end-to-end log ran with ASAN_OPTIONS=detect_leaks=0 (leak detection OFF). Only end-to-end-tests-asan-leakcheck.txt ran with leak detection ON.

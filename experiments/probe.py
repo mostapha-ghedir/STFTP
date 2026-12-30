@@ -1,5 +1,5 @@
 import os,sys,socket,time,subprocess,base64,struct,select
-sys.path.insert(0,os.path.dirname(os.path.abspath(__file__))); 
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); 
 from stftp_core import Handshake
 tftpd=sys.argv[1]; D='/tmp/pr'; os.makedirs(D+'/root',exist_ok=True); os.chmod(D,0o755)
 open(D+'/root/f','wb').write(os.urandom(4096)); os.chmod(D+'/root/f',0o644)

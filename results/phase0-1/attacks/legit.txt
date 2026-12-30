@@ -1,4 +1,0 @@
-['get', 'nofile', 'o'] 76 tftp: nofile: server error: file not found: No such file or directory
-['get', '../x', 'o'] 76 tftp: ../x: server error: access denied: access denied
-['put', 'up', 'new'] 76 tftp: new: server error: access denied: access denied
-['get', 'f', 'o'] 0 

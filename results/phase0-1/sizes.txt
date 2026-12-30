@@ -1,7 +1,0 @@
-commit(base)=4aedd4a  commit(now)=65efcb3+worktree
-base sizeof(struct stftp_session)=720
-base text=102709 data=4448 bss=2360 base/tftpd/tftpd
-base text=93973 data=3600 bss=2360 base/tftp/tftp
-final sizeof(struct stftp_session)=752
-final text=106185 data=4512 bss=2392 final/tftpd/tftpd
-final text=94693 data=3600 bss=2392 final/tftp/tftp

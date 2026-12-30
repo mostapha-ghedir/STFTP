@@ -1,3 +1,5 @@
+> **Outdated draft.** To be rewritten to match the final code.
+
 # S-TFTP Specification (v0.4)
 
 ## Goal
