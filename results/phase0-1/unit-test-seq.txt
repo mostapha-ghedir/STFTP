@@ -1,4 +1,0 @@
-     21474836480 cases, 1073741824 rejected at the range ends
-PASS seq_recover agrees with the reference for all 16-bit values
-PASS sealed-sequence window agrees with a plain set
-ALL TESTS PASSED
