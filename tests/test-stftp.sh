@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end tests of S-TFTP on localhost. Run as a normal user after "make".
-# Takes about two minutes (rejected handshakes wait 15 s before failing).
+# Takes about two and a half minutes (rejected handshakes wait 15 s before failing).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TFTPD=$ROOT/tftpd/tftpd TFTP=$ROOT/tftp/tftp
@@ -82,8 +82,8 @@ for s in socks:
 PY
     sleep 0.5
     check "replayed requests do not lock the device out" quick
-    half_open() { [ "$(pgrep -P $SRV | wc -l)" -le 4 ]; }
-    check "at most 4 half-open workers" half_open
+    half_open() { [ "$(pgrep -P $SRV | wc -l)" -le 5 ]; }   # the request and 4 repeats
+    check "replays hold at most 4 half-open workers" half_open
     # The same request again must be dropped by the listener, so that a
     # replay at any rate cannot keep evicting the device's own sessions
     sleep 1.1                   # rejections are logged at most once a second
@@ -127,6 +127,68 @@ PY
     copied_first() { cli a 127.0.0.1 $((PORT + 2)) -c get f copied && cmp -s copied "$D/root/f"; }
     check "a copy sent ahead of the request does not block it" copied_first
     kill $RELAY 2>/dev/null; wait $RELAY 2>/dev/null
+
+    # Devices that share a key and start together: each needs its own half-open
+    # slot until it has proven itself (the relay adds a 200 ms round trip)
+    python3 - "$((PORT + 3))" "$PORT" <<'PY' &
+import heapq, itertools, select, socket, sys, time
+l = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); l.bind(("127.0.0.1", int(sys.argv[1])))
+server = ("127.0.0.1", int(sys.argv[2])); flows = {}; ups = {}; queue = []; n = itertools.count()
+end = time.time() + 40
+while time.time() < end:
+    wait = max(0, queue[0][0] - time.time()) if queue else 0.5
+    for s in select.select([l, *ups], [], [], wait)[0]:
+        d, a = s.recvfrom(70000)
+        if s is l:
+            if a not in flows:
+                u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); flows[a] = [u, server]; ups[u] = a
+            u, tid = flows[a]; item = (u, d, server if d[1] in (1, 2) else tid)
+        else:
+            flows[ups[s]][1] = a; item = (l, d, ups[s])
+        heapq.heappush(queue, (time.time() + 0.1, next(n), item))
+    while queue and queue[0][0] <= time.time():
+        s, d, to = heapq.heappop(queue)[2]; s.sendto(d, to)
+PY
+    RELAY=$!; sleep 0.5
+    together() {
+        local i p= bad=0
+        for i in $(seq 16); do
+            timeout 30 "$TFTP" -m binary --key-file "$D/a.key" 127.0.0.1 $((PORT + 3)) -c get f "t_$i" 2>/dev/null & p="$p $!"
+        done
+        for i in $p; do wait "$i" || bad=1; done
+        [ $bad = 0 ]
+    }
+    check "16 devices sharing a key can start together" together
+    kill $RELAY 2>/dev/null; wait $RELAY 2>/dev/null
+
+    # 70 genuine requests that the server never received, then all of them at
+    # once: the number of workers stays bounded and the device is still served
+    python3 - "$((PORT + 4))" "$PORT" "$TFTP" "$D/a.key" "$D/held" <<'PY'
+import pickle, socket, subprocess, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", int(sys.argv[1]))); s.settimeout(10)
+held = []
+for _ in range(70):
+    c = subprocess.Popen([sys.argv[3], "-m", "binary", "--key-file", sys.argv[4], "127.0.0.1", sys.argv[1],
+                          "-c", "get", "f", "/dev/null"], stderr=subprocess.DEVNULL)
+    held.append(s.recv(1024)); c.kill(); c.wait()
+    s.setblocking(False)
+    try:
+        while True: s.recv(1024)
+    except BlockingIOError: pass
+    s.settimeout(10)
+pickle.dump(held, open(sys.argv[5], "wb"))
+PY
+    sleep 16                    # let the workers of earlier tests expire
+    python3 - "$PORT" "$D/held" <<'PY'
+import pickle, socket, sys, time
+socks = []
+for d in pickle.load(open(sys.argv[2], "rb")):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(d, ("127.0.0.1", int(sys.argv[1]))); socks.append(s); time.sleep(0.005)
+PY
+    sleep 0.5
+    bounded() { local w; w=$(pgrep -P $SRV | wc -l); echo "  workers: $w"; [ "$w" -gt 4 ] && [ "$w" -le 64 ]; }
+    check "at most 64 half-open workers" bounded
+    check "the device is served while all slots are taken" quick
 else
     echo "SKIP replay tests (python3 not found)"
 fi

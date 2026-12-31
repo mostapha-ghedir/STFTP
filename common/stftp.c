@@ -16,6 +16,9 @@
 #endif
 #include "stftp.h"
 #include "crypto/monocypher.h"
+#ifdef STFTP_OPENSSL
+#include <openssl/evp.h>
+#endif
 
 #define OP_DATA  3
 #define OP_ACK   4
@@ -671,12 +674,75 @@ static void seq_open_mark_op(struct stftp_session *s, uint64_t seq,
     w->used |= (uint64_t)1 << (w->hi - seq);
 }
 
+/*
+ * ChaCha20-Poly1305 (RFC 8439) over one record, with 4 bytes of associated
+ * data.  Both back ends give the same bytes.  in == out is allowed.  A record
+ * that does not authenticate leaves no plaintext behind.
+ */
+#ifdef STFTP_OPENSSL            /* ./configure --with-openssl */
+/* Selecting the cipher costs more than a small record, so it is done once. */
+static EVP_CIPHER_CTX *aead_ctx;
+
+static void aead_forget(void)           /* wipes the last key */
+{
+    EVP_CIPHER_CTX_free(aead_ctx);
+    aead_ctx = NULL;
+}
+
+static int aead_run(int enc, const uint8_t key[32], const uint8_t nonce[12],
+                    const uint8_t *ad, const uint8_t *in, uint8_t *out,
+                    int len, uint8_t tag[STFTP_TAG])
+{
+    int n = 0, rv = -1;
+
+    if (!aead_ctx) {
+        aead_ctx = EVP_CIPHER_CTX_new();
+        if (!aead_ctx || EVP_CipherInit_ex(aead_ctx, EVP_chacha20_poly1305(),
+                                           NULL, NULL, NULL, enc) != 1) {
+            aead_forget();
+            return -1;
+        }
+    }
+    if (EVP_CipherInit_ex(aead_ctx, NULL, NULL, key, nonce, enc) == 1 &&
+        (enc || EVP_CIPHER_CTX_ctrl(aead_ctx, EVP_CTRL_AEAD_SET_TAG,
+                                    STFTP_TAG, tag) == 1) &&
+        EVP_CipherUpdate(aead_ctx, NULL, &n, ad, 4) == 1 &&
+        (!len || EVP_CipherUpdate(aead_ctx, out, &n, in, len) == 1) &&
+        EVP_CipherFinal_ex(aead_ctx, out + len, &n) == 1 &&
+        (!enc || EVP_CIPHER_CTX_ctrl(aead_ctx, EVP_CTRL_AEAD_GET_TAG,
+                                     STFTP_TAG, tag) == 1))
+        rv = 0;
+    if (rv && !enc && len)
+        crypto_wipe(out, len);
+    return rv;
+}
+#else
+static void aead_forget(void)
+{
+}
+
+static int aead_run(int enc, const uint8_t key[32], const uint8_t nonce[12],
+                    const uint8_t *ad, const uint8_t *in, uint8_t *out,
+                    int len, uint8_t tag[STFTP_TAG])
+{
+    crypto_aead_ctx ctx;
+    int rv = 0;
+
+    crypto_aead_init_ietf(&ctx, key, nonce);
+    if (enc)
+        crypto_aead_write(&ctx, out, tag, ad, 4, in, len);
+    else
+        rv = crypto_aead_read(&ctx, out, tag, ad, 4, in, len);
+    crypto_wipe(&ctx, sizeof ctx);
+    return rv;
+}
+#endif
+
 int stftp_seal(struct stftp_session *s, const void *pkt, int len,
                void *out, int outsize)
 {
     const uint8_t *in = pkt;
     uint8_t *o = out, nonce[12];
-    crypto_aead_ctx ctx;
     uint64_t seq = 0;
     uint16_t op;
 
@@ -700,9 +766,8 @@ int stftp_seal(struct stftp_session *s, const void *pkt, int len,
     }
     record_nonce(nonce, op, seq);
     memcpy(o, in, 4);
-    crypto_aead_init_ietf(&ctx, s->ktx, nonce);
-    crypto_aead_write(&ctx, o + 4, o + len, o, 4, in + 4, len - 4);
-    crypto_wipe(&ctx, sizeof ctx);
+    if (aead_run(1, s->ktx, nonce, o, in + 4, o + 4, len - 4, o + len))
+        return -1;              /* the nonce stays used */
     if (op == OP_ERROR)
         s->err_sealed = true;
 #ifdef STFTP_TEST
@@ -716,10 +781,9 @@ int stftp_open(struct stftp_session *s, const void *pkt, int len,
 {
     const uint8_t *in = pkt;
     uint8_t *o = out, nonce[12], tag[STFTP_TAG], header[4];
-    crypto_aead_ctx ctx;
     uint64_t seq = 0;
     uint16_t op;
-    int plen, rv;
+    int plen;
     bool duplicate = false;
 
     if (!s)
@@ -755,10 +819,7 @@ int stftp_open(struct stftp_session *s, const void *pkt, int len,
     if ((op == OP_DATA || op == OP_ACK) && ensure_replay(s))
         return -1;
     record_nonce(nonce, op, seq);
-    crypto_aead_init_ietf(&ctx, s->krx, nonce);
-    rv = crypto_aead_read(&ctx, o + 4, in + plen, in, 4, in + 4, plen - 4);
-    crypto_wipe(&ctx, sizeof ctx);
-    if (rv)
+    if (aead_run(0, s->krx, nonce, in, in + 4, o + 4, plen - 4, tag))
         return -1;
     /* TFTP ACK has no payload.  Do not let an authenticated oversized or
      * extended ACK become a valid control packet after buffer truncation. */
@@ -954,6 +1015,7 @@ int stftp_reserve(struct stftp_session *s, size_t blksize)
 
 void stftp_end(struct stftp_session *s)
 {
+    aead_forget();
     if (!s)
         return;
     drop_cache(s);

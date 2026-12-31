@@ -1,0 +1,87 @@
+theory NoiseTFTP_Listener
+begin
+
+/*
+ * What the listener does with a request (tftpd/stftpd.c): only a request with
+ * an ephemeral key not accepted before may evict a half-open session. A
+ * repeat is dropped while a session started by the same key from the same
+ * source is live, and otherwise may start a session but evicts nothing.
+ *
+ * Abstractions: the memory of accepted keys is unlimited (C: the last 256 per
+ * device, lost on restart); the slot counts (64, of which 4 for repeats) and
+ * the timers are not modelled, so eviction may happen at any new request.
+ *
+ * Build flag: BUGGY_REPEAT_EVICTS   a repeat may evict too.
+ */
+
+builtins: symmetric-encryption, hashing
+functions: pk/1
+
+macros:
+  request(psk, kid, E) = <kid, E, senc(<'p1', kid, E>, h(<psk, kid, E, 'k1'>))>
+
+rule Provision:
+  [ Fr(~psk), Fr(~kid) ] --> [ !Key(~kid, ~psk), Out(~kid) ]
+
+rule Reveal_PSK:
+  [ !Key(kid, psk) ] --[ Reveal(kid) ]-> [ Out(psk) ]
+
+rule Client_Request:
+  [ !Key(kid, psk), Fr(~e) ]
+  --[ ClientSent(kid, pk(~e)) ]->
+  [ Out(request(psk, kid, pk(~e))) ]
+
+rule New_Request:
+  [ !Key(kid, psk), In(request(psk, kid, E)), In(src) ]
+  --[ New(kid, E), Accepted(kid, E), Start(kid, E, src) ]->
+  [ Session(kid, E, src) ]
+
+rule New_Request_Evicting:
+  [ !Key(kid, psk), In(request(psk, kid, E)), In(src), Session(kid, old, oldsrc) ]
+  --[ New(kid, E), Accepted(kid, E), Start(kid, E, src), Evict(kid, old, E), End(kid, old, oldsrc) ]->
+  [ Session(kid, E, src) ]
+
+rule Repeat_Request:
+  [ !Key(kid, psk), In(request(psk, kid, E)), In(src) ]
+  --[ Repeat(kid, E, src), Start(kid, E, src) ]->
+  [ Session(kid, E, src) ]
+
+#ifdef BUGGY_REPEAT_EVICTS
+rule Repeat_Request_Evicting:
+  [ !Key(kid, psk), In(request(psk, kid, E)), In(src), Session(kid, old, oldsrc) ]
+  --[ Repeat(kid, E, src), Start(kid, E, src), Evict(kid, old, E), End(kid, old, oldsrc) ]->
+  [ Session(kid, E, src) ]
+#endif
+
+rule Session_Ends:
+  [ Session(kid, E, src) ] --[ End(kid, E, src) ]-> [ ]
+
+restriction new_means_not_accepted_before:
+  "not (Ex kid E #i #j. New(kid, E) @ i & Accepted(kid, E) @ j & j < i)"
+
+restriction repeat_means_accepted_before:
+  "All kid E src #i. Repeat(kid, E, src) @ i ==> (Ex #j. Accepted(kid, E) @ j & j < i)"
+
+restriction one_live_session_per_source:
+  "All kid E src #i #j. Start(kid, E, src) @ i & Repeat(kid, E, src) @ j & i < j
+     ==> (Ex #k. End(kid, E, src) @ k & i < k & k < j)"
+
+lemma executable_eviction: exists-trace
+  "Ex kid old E #i. Evict(kid, old, E) @ i & not (Ex #r. Reveal(kid) @ r)"
+
+/* A copy sent first from elsewhere does not shut out the original */
+lemma executable_copy_first: exists-trace
+  "Ex kid E a b #i #j. New(kid, E) @ i & Start(kid, E, a) @ i & Repeat(kid, E, b) @ j & i < j
+     & not (a = b) & not (Ex #r. Reveal(kid) @ r)"
+
+/* Without the PSK, only a request the device itself made can evict ... */
+lemma eviction_needs_genuine_request:
+  "All kid old E #i. Evict(kid, old, E) @ i
+     ==> (Ex #j. ClientSent(kid, E) @ j & j < i) | (Ex #r. Reveal(kid) @ r & r < i)"
+
+/* ... and each such request can evict at most once, however often it is replayed */
+lemma one_eviction_per_request:
+  "All kid a b E #i #j. Evict(kid, a, E) @ i & Evict(kid, b, E) @ j
+     ==> #i = #j | (Ex #r. Reveal(kid) @ r)"
+
+end
