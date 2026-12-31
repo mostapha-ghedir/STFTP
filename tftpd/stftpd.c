@@ -3,6 +3,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -60,9 +61,48 @@ static void slot_pidfds_close(void)
     }
 }
 
+/* Listener only: a ring of accepted ephemerals per key, and one per slot */
+static uint8_t (*seen)[STFTPD_ID], (*slot_id)[STFTPD_ID + STFTPD_SRC];
+static unsigned char *seen_next;
+static uint8_t pending_id[STFTPD_ID];
+static size_t pending_key;
+static int pending;
+
+static void seen_clear(void)
+{
+    free(seen);
+    free(slot_id);
+    free(seen_next);
+    seen = NULL;
+    slot_id = NULL;
+    seen_next = NULL;
+    pending = 0;
+}
+
+static int recently_seen(size_t key, const uint8_t ephemeral[32])
+{
+    size_t i;
+
+    for (i = 0; i < STFTPD_SEEN; i++)
+        if (!memcmp(seen[key * STFTPD_SEEN + i], ephemeral, STFTPD_ID))
+            return 1;
+    return 0;
+}
+
+static void seen_commit(void)
+{
+    if (!pending)
+        return;
+    memcpy(seen[pending_key * STFTPD_SEEN + seen_next[pending_key]],
+           pending_id, STFTPD_ID);
+    seen_next[pending_key] = (seen_next[pending_key] + 1) % STFTPD_SEEN;
+    pending = 0;
+}
+
 static void slots_clear(void)
 {
     slot_pidfds_close();
+    seen_clear();
     free(worker_pidfd);
     free(expiry);
     if (word)
@@ -81,7 +121,7 @@ int stftpd_slots_init(size_t nkeys)
     void *p;
 
     slots_clear();
-    if (nkeys > SIZE_MAX / STFTPD_SLOTS) {
+    if (nkeys > SIZE_MAX / (STFTPD_SEEN * STFTPD_ID)) {
         errno = EOVERFLOW;
         return -1;
     }
@@ -109,6 +149,21 @@ int stftpd_slots_init(size_t nkeys)
         errno = saved_errno;
         return -1;
     }
+    seen = calloc(nkeys, STFTPD_SEEN * STFTPD_ID);
+    slot_id = calloc(n, sizeof *slot_id);
+    seen_next = calloc(nkeys, 1);
+    if (!seen || !slot_id || !seen_next) {
+        int saved_errno = errno;
+
+        seen_clear();
+        munmap(p, n * sizeof *word);
+        free(expiry);
+        free(worker_pidfd);
+        expiry = NULL;
+        worker_pidfd = NULL;
+        errno = saved_errno;
+        return -1;
+    }
     word = p;
     slot_count = n;
     for (i = 0; i < n; i++)
@@ -124,9 +179,11 @@ int stftpd_slots_init(size_t nkeys)
  * pidfd is available; otherwise the request is refused rather than risking
  * both an unbounded worker count and a signal to a recycled PID.
  */
-int stftpd_slot_reserve(size_t key)
+int stftpd_slot_reserve(size_t key, const uint8_t ephemeral[32],
+                        const uint8_t source[STFTPD_SRC])
 {
     size_t i, best, first;
+    int repeat;
     struct timespec ts = { 0, 0 };
     uint64_t old, expected;
 
@@ -134,6 +191,15 @@ int stftpd_slot_reserve(size_t key)
         return -1;
     first = key * STFTPD_SLOTS;
     (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    pending = 0;
+    repeat = recently_seen(key, ephemeral);
+    for (i = first; repeat && i < first + STFTPD_SLOTS; i++)
+        if (__atomic_load_n(&word[i], __ATOMIC_SEQ_CST) &&
+            expiry[i] > ts.tv_sec &&
+            !memcmp(slot_id[i], ephemeral, STFTPD_ID) &&
+            !memcmp(slot_id[i] + STFTPD_ID, source, STFTPD_SRC))
+            return 1;           /* Its worker retransmits its own reply. */
 
     if (!++ticket)
         ticket = 1;
@@ -148,14 +214,14 @@ int stftpd_slot_reserve(size_t key)
                 best = i;       /* A released slot is always reusable. */
                 break;
             }
-            if (worker_pidfd[i] < 0)
-                continue;       /* Cannot safely terminate this worker. */
+            if (repeat || worker_pidfd[i] < 0)
+                continue;       /* May not, or cannot safely, terminate it. */
             if (best == slot_count || expiry[i] < expiry[best])
                 best = i;
         }
         if (best == slot_count) {
-            mine = 0;
-            return -1;          /* No safe slot; do not fork another worker. */
+            mine = 0;           /* No slot; do not fork another worker. */
+            return repeat ? 1 : -1;
         }
 
         old = __atomic_load_n(&word[best], __ATOMIC_SEQ_CST);
@@ -171,6 +237,13 @@ int stftpd_slot_reserve(size_t key)
             worker_pidfd[best] = -1;
         }
         expiry[best] = ts.tv_sec + STFTPD_HALF_OPEN;
+        memcpy(slot_id[best], ephemeral, STFTPD_ID);
+        memcpy(slot_id[best] + STFTPD_ID, source, STFTPD_SRC);
+        if (!repeat) {
+            memcpy(pending_id, ephemeral, STFTPD_ID);
+            pending_key = key;
+            pending = 1;
+        }
         cur = best;
         return 0;
     }
@@ -187,6 +260,7 @@ void stftpd_slot_parent(pid_t pid)
     uint64_t registered = mine | (uint32_t)pid;
     int pfd;
 
+    seen_commit();              /* the fork succeeded */
     if (!mine || cur >= slot_count)
         return;
     pfd = slot_pidfd_open(pid);

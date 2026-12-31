@@ -2982,6 +2982,7 @@ static bool sec_screen(const struct tftphdr *tp, int size, int fd,
     const char *end = (const char *)tp + size;
     const char *f[4];
     const struct stftp_key *k;
+    uint8_t src[STFTPD_SRC];
     int i;
 
     for (i = 0; i < 4; i++) {
@@ -3007,8 +3008,21 @@ static bool sec_screen(const struct tftphdr *tp, int size, int fd,
         return false;
     }
     sec_key_index = k - sec_keys.keys;
-    if (stftpd_slot_reserve(sec_key_index)) {
-        sec_log_reject("half-open slot limit");
+    memset(src, 0, sizeof src);
+    memcpy(src, &peeraddr->sa.sa_family, sizeof peeraddr->sa.sa_family);
+    if (peeraddr->sa.sa_family == AF_INET) {
+        memcpy(src + 2, &peeraddr->si.sin_port, 2);
+        memcpy(src + 4, &peeraddr->si.sin_addr, 4);
+    }
+#ifdef HAVE_IPV6
+    else {
+        memcpy(src + 2, &peeraddr->s6.sin6_port, 2);
+        memcpy(src + 4, &peeraddr->s6.sin6_addr, 16);
+    }
+#endif
+    i = stftpd_slot_reserve(sec_key_index, sec_hs.re, src);
+    if (i) {
+        sec_log_reject(i > 0 ? "repeated request" : "half-open slot limit");
         return false;
     }
     return true;

@@ -84,6 +84,49 @@ PY
     check "replayed requests do not lock the device out" quick
     half_open() { [ "$(pgrep -P $SRV | wc -l)" -le 4 ]; }
     check "at most 4 half-open workers" half_open
+    # The same request again must be dropped by the listener, so that a
+    # replay at any rate cannot keep evicting the device's own sessions
+    sleep 1.1                   # rejections are logged at most once a second
+    python3 - "$PORT" "$D/request" <<'PY'
+import socket, sys, time
+data = open(sys.argv[2], "rb").read(); s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(2):
+    s.sendto(data, ("127.0.0.1", int(sys.argv[1]))); time.sleep(0.05)
+PY
+    sleep 0.3
+    check "a repeated request is refused" grep -q "repeated request" "$D/server.log"
+    python3 - "$PORT" "$D/request" <<'PY' &
+import socket, sys, time
+data = open(sys.argv[2], "rb").read(); s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+end = time.time() + 6
+while time.time() < end:
+    s.sendto(data, ("127.0.0.1", int(sys.argv[1]))); time.sleep(0.002)
+PY
+    FLOOD=$!; sleep 1
+    check "transfer succeeds during a flood of one replayed request" quick
+    wait $FLOOD
+
+    # Someone who sees a request may send a copy first, from another port; the
+    # device's own request must still be served
+    python3 - "$((PORT + 2))" "$PORT" <<'PY' &
+import select, socket, sys, time
+l = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); l.bind(("127.0.0.1", int(sys.argv[1])))
+up, other = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+server = ("127.0.0.1", int(sys.argv[2])); client = tid = None; end = time.time() + 40
+while time.time() < end:
+    for s in select.select([l, up], [], [], 1)[0]:
+        d, a = s.recvfrom(70000)
+        if s is l:
+            if client is None:
+                other.sendto(d, server); time.sleep(0.1)
+            client = a; up.sendto(d, server if tid is None or d[1] in (1, 2) else tid)
+        else:
+            tid = a; l.sendto(d, client)
+PY
+    RELAY=$!; sleep 0.5
+    copied_first() { cli a 127.0.0.1 $((PORT + 2)) -c get f copied && cmp -s copied "$D/root/f"; }
+    check "a copy sent ahead of the request does not block it" copied_first
+    kill $RELAY 2>/dev/null; wait $RELAY 2>/dev/null
 else
     echo "SKIP replay tests (python3 not found)"
 fi
