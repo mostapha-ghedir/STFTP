@@ -1,0 +1,73 @@
+theory NoiseTFTP_ReceiveWindow
+begin
+
+/*
+ * The receive-side replay window (common/stftp.c, stftp_open), for one
+ * direction of DATA records under ideal session keys. The attacker delivers
+ * the records in any order, any number of times.
+ *
+ * Bounds: four blocks, and a window of two positions (hi and hi-1) instead
+ * of the 64 of the C code. A record below the window is dropped (no rule).
+ * A repeated record is only signalled, so that TFTP can retransmit.
+ *
+ * Build flag: BUGGY_NOMARK   a late record is delivered without being marked.
+ */
+
+builtins: symmetric-encryption
+functions: w/1
+
+macros:
+  data(k, n, d) = <'DATA', w(n), senc(<'DATA', w(n), d>, <k, 'DATA', n>)>
+
+rule Numbers:
+  [ ] --[ OnlyOnce('numbers') ]->
+  [ !Succ('0','1'), !Succ('1','2'), !Succ('2','3'), !Succ('3','4'),
+    !Jump('0','2'), !Jump('0','3'), !Jump('0','4'), !Jump('1','3'), !Jump('1','4'), !Jump('2','4') ]
+restriction once: "All x #i #j. OnlyOnce(x) @ i & OnlyOnce(x) @ j ==> #i = #j"
+
+/* Each block is sealed exactly once (proven separately: nonce_unique) */
+rule Session:
+  [ Fr(~k), Fr(~d1), Fr(~d2), Fr(~d3), Fr(~d4) ]
+  --[ Sent(~k, '1', ~d1), Sent(~k, '2', ~d2), Sent(~k, '3', ~d3), Sent(~k, '4', ~d4), Keyed(~k) ]->
+  [ Window(~k, '0', '1'), !SessionKey(~k),
+    Out(data(~k, '1', ~d1)), Out(data(~k, '2', ~d2)), Out(data(~k, '3', ~d3)), Out(data(~k, '4', ~d4)) ]
+
+rule Reveal_Key:
+  [ !SessionKey(k) ] --[ Reveal(k) ]-> [ Out(k) ]
+
+/* Window(k, hi, seen): seen = '1' if block hi-1 was delivered */
+
+rule Next_Block:
+  [ !Succ(hi, n), Window(k, hi, b), In(data(k, n, d)) ]
+  --[ Delivered(k, n, d) ]->
+  [ Window(k, n, '1'), !Got(k, n, data(k, n, d)) ]
+
+rule Jump_Ahead:
+  [ !Jump(hi, n), Window(k, hi, b), In(data(k, n, d)) ]
+  --[ Delivered(k, n, d), Gap(k, n) ]->
+  [ Window(k, n, '0'), !Got(k, n, data(k, n, d)) ]
+
+rule Late_Block:
+  [ !Succ(n, hi), Window(k, hi, '0'), In(data(k, n, d)) ]
+  --[ Delivered(k, n, d), Late(k, n) ]->
+  [ Window(k, hi, '1'), !Got(k, n, data(k, n, d)) ]
+
+rule Repeated_Record:
+  [ !Got(k, n, r), In(r) ] --[ Replayed(k, n) ]-> [ ]
+
+lemma executable_reordered: exists-trace
+  "Ex k d #i #j. Gap(k, '3') @ i & Late(k, '2') @ j & Delivered(k, '2', d) @ j & i < j
+     & not (Ex x #r. Reveal(x) @ r)"
+
+lemma executable_repeat: exists-trace
+  "Ex k n #i. Replayed(k, n) @ i & not (Ex x #r. Reveal(x) @ r)"
+
+lemma delivered_once [use_induction]:
+  "All k n d e #i #j. Delivered(k, n, d) @ i & Delivered(k, n, e) @ j
+     ==> #i = #j | (Ex #r. Reveal(k) @ r)"
+
+lemma delivered_authentic:
+  "All k n d #i. Delivered(k, n, d) @ i
+     ==> (Ex #j. Sent(k, n, d) @ j & j < i) | (Ex #r. Reveal(k) @ r)"
+
+end

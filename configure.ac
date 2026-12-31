@@ -238,6 +238,17 @@ PA_ARG_DISABLED([remap],
    [AC_DEFINE([WITH_REGEX], 1,
 	     [Define if we are compiling with regex filename remapping.])])])])
 
+AC_ARG_WITH([openssl],
+ [AS_HELP_STRING([--with-openssl],
+   [encrypt S-TFTP records with OpenSSL libcrypto (faster) instead of the built-in code])],
+ [], [with_openssl=no])
+AS_IF([test x"$with_openssl" != xno],
+ [AC_CHECK_HEADER([openssl/evp.h], [], [AC_MSG_ERROR([openssl/evp.h not found])])
+  AC_SEARCH_LIBS([EVP_chacha20_poly1305], [crypto], [],
+    [AC_MSG_ERROR([libcrypto with ChaCha20-Poly1305 not found])])
+  AC_DEFINE([STFTP_OPENSSL], [1], [Define to encrypt records with OpenSSL])
+  common_libs="$LIBS"])
+
 PA_ARG_DISABLED([stftp],
  [disable S-TFTP security extension], [],
  [AC_DEFINE([HAVE_STFTP], 1, [Define if S-TFTP support is enabled])])

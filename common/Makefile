@@ -38,3 +38,6 @@ install:
 
 clean:
 	rm -f $(LIB)
+
+# Used once per transfer: size matters more than speed here
+stftp.$(O) stftp-noise.$(O) blake2s-ref.$(O): CFLAGS += -Os

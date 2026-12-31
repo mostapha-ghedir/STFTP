@@ -10,6 +10,12 @@ RECORDS = {
     "noisetftp-records.spthy": set(),
     "noisetftp-records-buggy-reseal.spthy": {"BUGGY_RESEAL"},
 }
+EXTRA = {                        # output: (source, flags)
+    "noisetftp-window.spthy": ("noisetftp-window.spthy.in", set()),
+    "noisetftp-window-buggy-nomark.spthy": ("noisetftp-window.spthy.in", {"BUGGY_NOMARK"}),
+    "noisetftp-listener.spthy": ("noisetftp-listener.spthy.in", set()),
+    "noisetftp-listener-buggy-repeat.spthy": ("noisetftp-listener.spthy.in", {"BUGGY_REPEAT_EVICTS"}),
+}
 src = None
 def render(src, defs):
     out, stack = [], []          # stack of (active, parent_active)
@@ -34,4 +40,6 @@ for name, defs in VARIANTS.items():
     open(os.path.join(here, name), "w").write(render(src, defs))
 for name, defs in RECORDS.items():
     srcfile = "noisetftp-bounded.spthy.in" if "bounded" in name else "noisetftp-records.spthy.in"
+    open(os.path.join(here, name), "w").write(render(open(os.path.join(here, srcfile)).read(), defs))
+for name, (srcfile, defs) in EXTRA.items():
     open(os.path.join(here, name), "w").write(render(open(os.path.join(here, srcfile)).read(), defs))

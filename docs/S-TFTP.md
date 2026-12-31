@@ -71,7 +71,7 @@ Block number wraps to 0; other rollover values are rejected.
   a valid tagged packet from the client.
 - A duplicate request (same e_c, address, port) MAY create a new session
   with fresh keys; the client locks to the first valid OACK.
-  Keep the per-kid limit: half-open sessions expire after 15 s, max 4 per kid.
+  Keep the per-kid limit: half-open sessions expire after 15 s, max 64 per kid.
 - After the last block keep state for two timeouts, then erase keys.
   Erase ephemeral secrets once session keys exist.
 - Per-device read/write rights, directory, maximum size.
@@ -132,3 +132,11 @@ cleartext request (which is empty for S-TFTP).
   are in the opcode's own cache; each cache has at most windowsize slots,
   including its fixed record header and alignment overhead.
 - The half-open limit is per listener process; inetd instances do not share it.
+
+## Build options
+
+`./configure --with-openssl` encrypts records with OpenSSL's ChaCha20-Poly1305
+instead of the built-in Monocypher code. The bytes on the wire are the same, so
+the two builds interoperate. It is faster for large files and, because the
+library has to be loaded, slower for very small ones. The handshake always uses
+the built-in code.

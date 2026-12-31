@@ -63,7 +63,8 @@ static void slot_pidfds_close(void)
 
 /* Listener only: a ring of accepted ephemerals per key, and one per slot */
 static uint8_t (*seen)[STFTPD_ID], (*slot_id)[STFTPD_ID + STFTPD_SRC];
-static unsigned char *seen_next;
+static unsigned char *slot_repeat;
+static uint16_t *seen_next;
 static uint8_t pending_id[STFTPD_ID];
 static size_t pending_key;
 static int pending;
@@ -72,9 +73,11 @@ static void seen_clear(void)
 {
     free(seen);
     free(slot_id);
+    free(slot_repeat);
     free(seen_next);
     seen = NULL;
     slot_id = NULL;
+    slot_repeat = NULL;
     seen_next = NULL;
     pending = 0;
 }
@@ -151,8 +154,9 @@ int stftpd_slots_init(size_t nkeys)
     }
     seen = calloc(nkeys, STFTPD_SEEN * STFTPD_ID);
     slot_id = calloc(n, sizeof *slot_id);
-    seen_next = calloc(nkeys, 1);
-    if (!seen || !slot_id || !seen_next) {
+    slot_repeat = calloc(n, 1);
+    seen_next = calloc(nkeys, sizeof *seen_next);
+    if (!seen || !slot_id || !slot_repeat || !seen_next) {
         int saved_errno = errno;
 
         seen_clear();
@@ -182,7 +186,7 @@ int stftpd_slots_init(size_t nkeys)
 int stftpd_slot_reserve(size_t key, const uint8_t ephemeral[32],
                         const uint8_t source[STFTPD_SRC])
 {
-    size_t i, best, first;
+    size_t i, best, first, repeats = 0;
     int repeat;
     struct timespec ts = { 0, 0 };
     uint64_t old, expected;
@@ -194,12 +198,17 @@ int stftpd_slot_reserve(size_t key, const uint8_t ephemeral[32],
 
     pending = 0;
     repeat = recently_seen(key, ephemeral);
-    for (i = first; repeat && i < first + STFTPD_SLOTS; i++)
-        if (__atomic_load_n(&word[i], __ATOMIC_SEQ_CST) &&
-            expiry[i] > ts.tv_sec &&
-            !memcmp(slot_id[i], ephemeral, STFTPD_ID) &&
+    for (i = first; repeat && i < first + STFTPD_SLOTS; i++) {
+        if (!__atomic_load_n(&word[i], __ATOMIC_SEQ_CST) ||
+            expiry[i] <= ts.tv_sec)
+            continue;
+        if (!memcmp(slot_id[i], ephemeral, STFTPD_ID) &&
             !memcmp(slot_id[i] + STFTPD_ID, source, STFTPD_SRC))
             return 1;           /* Its worker retransmits its own reply. */
+        repeats += slot_repeat[i];
+    }
+    if (repeats >= STFTPD_REPEATS)
+        return 1;
 
     if (!++ticket)
         ticket = 1;
@@ -239,6 +248,7 @@ int stftpd_slot_reserve(size_t key, const uint8_t ephemeral[32],
         expiry[best] = ts.tv_sec + STFTPD_HALF_OPEN;
         memcpy(slot_id[best], ephemeral, STFTPD_ID);
         memcpy(slot_id[best] + STFTPD_ID, source, STFTPD_SRC);
+        slot_repeat[best] = (unsigned char)repeat;
         if (!repeat) {
             memcpy(pending_id, ephemeral, STFTPD_ID);
             pending_key = key;

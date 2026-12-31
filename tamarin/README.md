@@ -52,6 +52,16 @@ blocks 2 and 3, `error_only_after_proof`, `client_error_authentic`, executabilit
 Buggy variants fail exactly the lemma they are meant to break: `nonce_unique` (reseal) and
 `error_only_after_proof` (early error). That shows the lemmas have teeth.
 
+## Receive window and repeated requests (added, not yet run)
+
+* `noisetftp-window.spthy`: the receive-side replay window, four blocks, window of two.
+  Expected: `delivered_once`, `delivered_authentic` and both executability lemmas verified;
+  in `-buggy-nomark`, `delivered_once` falsified.
+* `noisetftp-listener.spthy`: the rule for repeated requests. Expected: all four lemmas
+  verified; in `-buggy-repeat`, `one_eviction_per_request` falsified. Slot counts, timers and
+  the 256-entry limit of the memory are abstracted away, so this is not a proof of
+  availability.
+
 ## What this does NOT establish
 
 1. **Modular argument.** `nonce_unique`, uniqueness and ordering are proven with ideal keys. That
