@@ -1,0 +1,9 @@
+start 2027-01-01T01:18:20+01:00 ee448e2
+seed=8401 iterations=3000 oack=1150 proofs=875 other_replies=1297 silent=553
+seed=8402 iterations=3000 oack=1197 proofs=890 other_replies=1284 silent=519
+seed=8403 iterations=3000 oack=1147 proofs=863 other_replies=1315 silent=538
+seed=8404 iterations=3000 oack=1154 proofs=864 other_replies=1311 silent=535
+seed=8405 iterations=3000 oack=1186 proofs=897 other_replies=1243 silent=571
+seed=8406 iterations=3000 oack=1154 proofs=855 other_replies=1285 silent=561
+final transfer OK
+rounds=6 seconds=623 sanitizer_files=0

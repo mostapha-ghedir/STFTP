@@ -1,0 +1,21 @@
+start 2026-12-30T20:12:07+01:00 commit a673e5d
+seed=7101 iterations=3000 oack=1148 proofs=864 other_replies=1313 silent=539
+seed=7102 iterations=3000 oack=1202 proofs=893 other_replies=1289 silent=509
+seed=7103 iterations=3000 oack=1101 proofs=825 other_replies=1339 silent=560
+seed=7104 iterations=3000 oack=1154 proofs=858 other_replies=1300 silent=546
+seed=7105 iterations=3000 oack=1133 proofs=855 other_replies=1272 silent=595
+seed=7106 iterations=3000 oack=1129 proofs=873 other_replies=1327 silent=544
+seed=7107 iterations=3000 oack=1186 proofs=920 other_replies=1249 silent=565
+seed=7108 iterations=3000 oack=1137 proofs=821 other_replies=1349 silent=514
+seed=7109 iterations=3000 oack=1151 proofs=868 other_replies=1274 silent=575
+seed=7110 iterations=3000 oack=1214 proofs=926 other_replies=1257 silent=529
+seed=7111 iterations=3000 oack=1140 proofs=862 other_replies=1337 silent=523
+seed=7112 iterations=3000 oack=1162 proofs=884 other_replies=1315 silent=523
+seed=7113 iterations=3000 oack=1149 proofs=865 other_replies=1277 silent=574
+seed=7114 iterations=3000 oack=1170 proofs=901 other_replies=1294 silent=536
+seed=7115 iterations=3000 oack=1146 proofs=868 other_replies=1317 silent=537
+seed=7116 iterations=3000 oack=1168 proofs=844 other_replies=1303 silent=529
+seed=7117 iterations=3000 oack=1142 proofs=864 other_replies=1334 silent=524
+seed=7118 iterations=3000 oack=1157 proofs=887 other_replies=1326 silent=517
+final transfer OK
+rounds=18 end 2026-12-30T20:43:32+01:00 sanitizer_files=0
