@@ -1,0 +1,25 @@
+== test-vectors
+PASS noise hash
+PASS record layer
+ALL TESTS PASSED
+rc=0
+== test-record
+PASS max_size overflow rejected
+PASS max_size trailing junk rejected
+ALL TESTS PASSED
+rc=0
+== test-packets
+PASS low-order peer key is rejected during msg2 writing
+PASS low-order peer key is rejected during message reading
+ALL TESTS PASSED
+rc=0
+== test-error
+PASS unterminated two-byte ERROR
+PASS control-character ERROR
+ALL ERROR BOUNDARY TESTS PASSED
+rc=0
+== test-seq
+PASS seq_recover agrees with the reference edge grid
+PASS sealed-sequence window agrees with a plain set
+ALL TESTS PASSED
+rc=0

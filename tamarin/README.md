@@ -14,12 +14,12 @@ cryptography). It proves properties of the *design*, not of the C code.
 | `noisetftp-records-buggy-reseal.spthy` | same, but a retransmission encrypts a changed buffer under the same nonce |
 | `noisetftp-bounded.spthy` | record layer with block numbers 0..3 (all of its lemmas are proven) |
 | `../stftp_wrq.spthy` | the earlier model, kept for comparison (7 lemmas, single block) |
-| `logs/*.log`, `logs/SUMMARY.txt` | raw output of the official run |
+| `logs/*.log`, `logs/SUMMARY.txt` | raw output of the run of the first five models |
 
 ## Run
 
     export PATH=/path/to/tamarin:/path/to/maude:$PATH
-    tamarin/run-all.sh                 # all five models, about 8 minutes on one core
+    tamarin/run-all.sh                 # all models
     tamarin/run-all.sh noisetftp       # one model (211 s)
     tamarin/prove.sh tamarin/noisetftp.spthy client_authenticates_server 120   # one lemma
     tamarin/summarize.sh               # rebuild logs/SUMMARY.txt from the logs
@@ -52,15 +52,19 @@ blocks 2 and 3, `error_only_after_proof`, `client_error_authentic`, executabilit
 Buggy variants fail exactly the lemma they are meant to break: `nonce_unique` (reseal) and
 `error_only_after_proof` (early error). That shows the lemmas have teeth.
 
-## Receive window and repeated requests (added, not yet run)
+## Receive window and repeated requests
 
-* `noisetftp-window.spthy`: the receive-side replay window, four blocks, window of two.
-  Expected: `delivered_once`, `delivered_authentic` and both executability lemmas verified;
-  in `-buggy-nomark`, `delivered_once` falsified.
-* `noisetftp-listener.spthy`: the rule for repeated requests. Expected: all four lemmas
-  verified; in `-buggy-repeat`, `one_eviction_per_request` falsified. Slot counts, timers and
-  the 256-entry limit of the memory are abstracted away, so this is not a proof of
-  availability.
+Run by the author; logs are in `../results/tamarin/`.
+
+| model | result |
+|---|---|
+| `noisetftp-window.spthy` (four blocks, window of two positions) | 4 verified |
+| `noisetftp-window-buggy-nomark.spthy` | `delivered_once` falsified, as intended (`--prove=delivered_once --stop-on-trace=BFS`; no log kept) |
+| `noisetftp-listener.spthy` (new and repeated requests) | 4 verified |
+| `noisetftp-listener-buggy-repeat.spthy` | `one_eviction_per_request` falsified, as intended |
+
+Slot counts, timers and the 256-entry limit of the listener's memory are abstracted away, so this
+is not a proof of availability. These models are not composed with the others.
 
 ## What this does NOT establish
 
@@ -74,8 +78,7 @@ Buggy variants fail exactly the lemma they are meant to break: `nonce_unique` (r
    rebuilds the 56-bit number is checked exhaustively in C (`tests/stftp/test-seq.c`), not in Tamarin.
 4. **No code verification.** AEAD is ideal; X25519 low-order points, side channels, memory
    safety, timing, file system behaviour and denial of service are outside the model. The
-   length of the OACK (which tells whether a requested file exists) is not modelled; see
-   `docs/VERIFICATION.md`.
+   fixed length of the OACK is not modelled.
 5. The "retransmission" in the fixed models is the attacker's ability to replay; the property
    that matters (one AEAD call per nonce) is expressed by `Sealed()` actions and the
    linear state, mirroring the C record cache. `test-record.c` checks the C side.

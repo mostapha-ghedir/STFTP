@@ -9,7 +9,8 @@ trap '[ -n "$SRV" ] && kill $SRV 2>/dev/null; rm -rf "$D"' EXIT
 chmod 755 "$D"; mkdir "$D/root"
 
 ${CC:-gcc} ${PROBE_CFLAGS:--g} -I"$ROOT/common" -I"$ROOT" -I"$ROOT/config" \
-    -o "$D/probe" "$ROOT/tests/stftp/probe.c" "$ROOT/common/libcommon.a" || exit 1
+    -o "$D/probe" "$ROOT/tests/stftp/probe.c" "$ROOT/common/libcommon.a" \
+    $(sed -n 's/^LIBS *= *//p' "$ROOT/config/MCONFIG") || exit 1
 K=0102030405060708 P=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 (umask 077; echo "$K $P rw $D/root 100000000" > "$D/server.keys"; echo "$K $P" > "$D/a.key")
 echo secret-content > "$D/root/exists"; chmod 644 "$D/root/exists"

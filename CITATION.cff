@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it."
+title: "NoiseTFTP: Authenticated Encryption for TFTP with a Pre-Shared-Key Noise Handshake"
+version: 1.0.0
+authors:
+  - family-names: Ghedir
+    given-names: Mostafa
+    email: mostapha.ghedirr@gmail.com
+repository-code: "https://github.com/mostapha-ghedir/STFTP"

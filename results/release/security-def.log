@@ -1,0 +1,70 @@
+PASS RRQ exists, silent: no error before proof
+PASS RRQ missing, silent: no error before proof
+PASS RRQ denied, silent: no error before proof
+PASS WRQ bad directory, silent: no error before proof
+PASS RRQ exists, forge: no error before proof
+PASS RRQ missing, forge: no error before proof
+PASS RRQ denied, forge: no error before proof
+PASS WRQ bad directory, forge: no error before proof
+PASS error is delivered after proof
+PASS FIFO RRQ is rejected after proof
+PASS OACK length is the same for every file state and option set ( 248 248 248 248 248 248 248 248 )
+PASS OACK returned for cookie 120, exists
+PASS OACK returned for cookie 120, missing
+PASS OACK returned for cookie 120, denied
+PASS OACK returned for cookie 121, exists
+PASS OACK returned for cookie 121, missing
+PASS OACK returned for cookie 121, denied
+PASS OACK returned for cookie 255, exists
+PASS OACK returned for cookie 255, missing
+PASS OACK returned for cookie 255, denied
+PASS OACK length is fixed for boundary cookies ( 248 248 248 248 248 248 248 248 248 )
+PASS rollover=1 is not acknowledged
+PASS rollover=0 is acknowledged
+PASS DATA retransmission is byte-identical
+PASS read through abs is refused
+PASS read through rel is refused
+PASS read through outdir/secret is refused
+PASS upload through a directory link is refused
+PASS upload onto a link leaves its target
+PASS a link inside the directory still works
+PASS upload into a subdirectory works
+PASS RRQ: OACK options decrypt
+PASS RRQ: 5000-byte file received intact over 5 blocks
+PASS WRQ: every DATA acknowledged with a valid record
+PASS WRQ: stored file equals the upload
+PASS RRQ missing file: encrypted ERROR record
+PASS RRQ FIFO: rejected after proof without blocking
+PASS WRQ FIFO: rejected after proof without blocking
+PASS malformed P1 (dangling option name): encrypted ERROR
+PASS malformed P1 (trailing empty field): encrypted ERROR
+PASS malformed P1 (dangling option after a pair): encrypted ERROR
+PASS malformed P1 does not create an upload
+PASS damaged ACK 0 (tag) gets no answer
+PASS genuine ACK 0 afterwards still works
+PASS header with altered block number is ignored
+PASS header with altered opcode is ignored
+PASS genuine ACK 1 afterwards gets DATA 2
+PASS ACK 0 of session A replayed into session B is ignored
+PASS session B still works with its own keys
+PASS 3000 replays of one recorded request sent in 0.0 s
+PASS legitimate transfer works again within 45 s of the replay flood
+PASS Python client: interoperability and protocol abuse
+PASS killed after OACK, before any DATA: destination is the old file
+     leftover files after the kill: none
+PASS restart removes the leftover temporary files (0 before, 0 after)
+PASS killed after DATA 1: destination is the old file
+     leftover files after the kill: ['.stftp-d8036764cf759bab.tmp']
+PASS restart removes the leftover temporary files (1 before, 0 after)
+PASS killed after DATA 3: destination is the old file
+     leftover files after the kill: ['.stftp-2d3c81764c52d7e6.tmp']
+PASS restart removes the leftover temporary files (1 before, 0 after)
+PASS killed before the final block is acknowledged: destination is the old file (or the complete new one)
+     leftover files after the kill: ['.stftp-1dd385eb509cb5f2.tmp']
+PASS restart removes the leftover temporary files (1 before, 0 after)
+PASS listener killed alone: the orphaned worker cleans up and the old file survives
+PASS a second server leaves the temporary file of a running upload alone
+PASS that upload still completes
+PASS after the kills, a normal upload still completes
+PASS server killed at every stage of an upload
+ALL SECURITY TESTS PASSED

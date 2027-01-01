@@ -1,0 +1,9 @@
+LIBRARY text+rodata 19445
+LIBRARY .data 0
+LIBRARY .bss 0
+(3348, ('_start', 'stftp_client_finish', 'stftp_hs_read', 'mix_psk', 'hkdf', 'stftp_hmac', 'blake2s_final', 'blake2s_compress'))
+stftp_client_request (1756, ('stftp_client_request', 'stftp_hs_write', 'mix_psk', 'hkdf', 'stftp_hmac', 'blake2s_final', 'blake2s_compress'))
+stftp_client_finish (1924, ('stftp_client_finish', 'stftp_hs_read', 'mix_psk', 'hkdf', 'stftp_hmac', 'blake2s_final', 'blake2s_compress'))
+stftp_sealed_record (736, ('stftp_sealed_record', 'stftp_seal', 'aead_run', 'crypto_aead_read', 'lock_auth', 'crypto_poly1305_update', 'poly_blocks'))
+stftp_deliver (744, ('stftp_deliver', 'stftp_open', 'aead_run', 'crypto_aead_read', 'lock_auth', 'crypto_poly1305_update', 'poly_blocks'))
+indirect calls: {'blake2s_final'} dynamic frames: []

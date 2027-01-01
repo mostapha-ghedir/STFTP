@@ -14,7 +14,7 @@
 
 #define STFTP_TAG       16
 #define STFTP_MAX_WINDOW 64
-#define STFTP_MAX_P1    315
+#define STFTP_MAX_P1    312
 #define STFTP_MAX_P2    400
 #define STFTP_P2_PAD    128     /* every P2 is zero-padded to this length on the wire */
 #define STFTP_MAX_VALUE 640     /* base64url text including NUL */

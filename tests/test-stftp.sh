@@ -82,7 +82,14 @@ for s in socks:
 PY
     sleep 0.5
     check "replayed requests do not lock the device out" quick
-    half_open() { [ "$(pgrep -P $SRV | wc -l)" -le 5 ]; }   # the request and 4 repeats
+    half_open() {               # the request and 4 repeats
+        local i             # a finished transfer may still be exiting
+        for i in $(seq 20); do
+            [ "$(pgrep -P $SRV | wc -l)" -le 5 ] && return 0
+            sleep 0.1
+        done
+        return 1
+    }
     check "replays hold at most 4 half-open workers" half_open
     # The same request again must be dropped by the listener, so that a
     # replay at any rate cannot keep evicting the device's own sessions

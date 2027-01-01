@@ -1,0 +1,4 @@
+PASS upload over a file the server cannot write is refused
+PASS upload over a writable file works
+PASS new upload works
+PASS 1100 devices load with a soft limit of 1024 descriptors
