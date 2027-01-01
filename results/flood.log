@@ -1,0 +1,4 @@
+rate=none sent_per_s=0 legit=10/10 median_ms=13 server_cpu_s=0.00 window_s=0.1
+rate=1000 sent_per_s=1000 legit=10/10 median_ms=13 server_cpu_s=0.29 window_s=11.5
+rate=10000 sent_per_s=10000 legit=10/10 median_ms=14 server_cpu_s=2.18 window_s=11.5
+rate=max sent_per_s=628508 legit=9/10 median_ms=31 server_cpu_s=10.90 window_s=11.5

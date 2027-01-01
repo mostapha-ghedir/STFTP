@@ -1,0 +1,9 @@
+LIBRARY text+rodata 18075
+LIBRARY .data 0
+LIBRARY .bss 0
+(3356, ('_start', 'stftp_client_finish', 'stftp_hs_read', 'crypto_x25519', 'scalarmult', 'OUTLINED_FUNCTION_21', 'fe_invert', 'invsqrt', 'fe_mul', 'OUTLINED_FUNCTION_29'))
+stftp_client_request (1780, ('stftp_client_request', 'stftp_hs_write', 'crypto_x25519_public_key', 'crypto_x25519', 'scalarmult', 'OUTLINED_FUNCTION_21', 'fe_invert', 'invsqrt', 'fe_mul', 'OUTLINED_FUNCTION_29'))
+stftp_client_finish (1932, ('stftp_client_finish', 'stftp_hs_read', 'crypto_x25519', 'scalarmult', 'OUTLINED_FUNCTION_21', 'fe_invert', 'invsqrt', 'fe_mul', 'OUTLINED_FUNCTION_29'))
+stftp_sealed_record (724, ('stftp_sealed_record', 'stftp_seal', 'aead_run', 'crypto_aead_read', 'crypto_chacha20_djb', 'chacha20_rounds'))
+stftp_deliver (716, ('stftp_deliver', 'stftp_open', 'aead_run', 'crypto_aead_read', 'crypto_chacha20_djb', 'chacha20_rounds'))
+indirect calls: {'hkdf', 'crypto_chacha20_djb', 'poly_blocks', 'scalarmult', 'invsqrt', 'blake2s_final', 'lock_auth', 'stftp_hmac', 'stftp_client_finish', 'x16', 'stftp_hs_write'} dynamic frames: []

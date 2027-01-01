@@ -1,0 +1,3 @@
+seal 512: 1.69 us 303 MB/s
+seal 1428: 4.19 us 341 MB/s
+seal 8192: 21.65 us 378 MB/s

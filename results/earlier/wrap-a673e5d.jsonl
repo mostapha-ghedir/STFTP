@@ -1,0 +1,12 @@
+{"run": 1, "mode": "plain", "op": "get", "rc": 0, "match": true, "s": 7.9, "proxy": "in=112231 loss=22 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}
+{"run": 1, "mode": "plain", "op": "put", "rc": 0, "match": true, "s": 8.5, "proxy": "in=124329 loss=24 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}
+{"run": 1, "mode": "secure", "op": "get", "rc": 0, "match": true, "s": 9.0, "proxy": "in=135144 loss=27 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}
+{"run": 1, "mode": "secure", "op": "put", "rc": 0, "match": true, "s": 9.3, "proxy": "in=141711 loss=28 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}
+{"run": 2, "mode": "plain", "op": "get", "rc": 0, "match": true, "s": 8.8, "proxy": "in=130237 loss=33 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}
+{"run": 2, "mode": "plain", "op": "put", "rc": 0, "match": true, "s": 10.6, "proxy": "in=145432 loss=34 dup=0 reorder=0 wrapdrop=6 queuefull=0", "err": ""}
+{"run": 2, "mode": "secure", "op": "get", "rc": 0, "match": true, "s": 9.2, "proxy": "in=138688 loss=33 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}
+{"run": 2, "mode": "secure", "op": "put", "rc": 0, "match": true, "s": 12.3, "proxy": "in=161955 loss=39 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}
+{"run": 3, "mode": "plain", "op": "get", "rc": 0, "match": true, "s": 9.0, "proxy": "in=114313 loss=26 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}
+{"run": 3, "mode": "plain", "op": "put", "rc": 0, "match": true, "s": 8.7, "proxy": "in=131097 loss=29 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}
+{"run": 3, "mode": "secure", "op": "get", "rc": 0, "match": true, "s": 9.1, "proxy": "in=114313 loss=26 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}
+{"run": 3, "mode": "secure", "op": "put", "rc": 0, "match": true, "s": 9.4, "proxy": "in=143663 loss=34 dup=0 reorder=0 wrapdrop=7 queuefull=0", "err": ""}

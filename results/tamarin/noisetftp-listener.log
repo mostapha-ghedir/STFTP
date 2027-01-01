@@ -1,0 +1,310 @@
+maude tool: 'maude'
+ checking version: 3.5.1. OK.
+ checking installation: OK.
+[Theory NoiseTFTP_Listener] Theory loaded
+[Theory NoiseTFTP_Listener] Theory translated
+[Theory NoiseTFTP_Listener] Theory closed
+[Saturating Sources] Step 1 (Max 5)
+[Saturating Sources] Done
+theory NoiseTFTP_Listener
+
+begin
+
+// Function signature and definition of the equational theory E
+
+functions: fst/1, h/1, pair/2, pk/1, sdec/2, senc/2, snd/1
+equations:
+    fst(<x.1, x.2>) = x.1,
+    sdec(senc(x.1, x.2), x.2) = x.1,
+    snd(<x.1, x.2>) = x.2
+
+macros: request( psk, kid, E ) =  <kid, E, 
+                                   senc(<'p1', kid, E>, h(<psk, kid, E, 'k1'>))>
+
+rule (modulo E) Provision:
+   [ Fr( ~psk ), Fr( ~kid ) ] --> [ !Key( ~kid, ~psk ), Out( ~kid ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Reveal_PSK:
+   [ !Key( kid, psk ) ] --[ Reveal( kid ) ]-> [ Out( psk ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Client_Request:
+   [ !Key( kid, psk ), Fr( ~e ) ]
+  --[ ClientSent( kid, pk(~e) ) ]->
+   [ Out( request(psk, kid, pk(~e)) ) ]
+
+  /*
+  rule (modulo AC) Client_Request:
+     [ !Key( kid, psk ), Fr( ~e ) ]
+    --[ ClientSent( kid, pk(~e) ) ]->
+     [
+     Out( <kid, pk(~e), senc(<'p1', kid, pk(~e)>, h(<psk, kid, pk(~e), 'k1'>))
+          >
+     )
+     ]
+  */
+
+rule (modulo E) New_Request:
+   [ !Key( kid, psk ), In( request(psk, kid, E) ), In( src ) ]
+  --[ New( kid, E ), Accepted( kid, E ), Start( kid, E, src ) ]->
+   [ Session( kid, E, src ) ]
+
+  /*
+  rule (modulo AC) New_Request:
+     [
+     !Key( kid, psk ),
+     In( <kid, E, senc(<'p1', kid, E>, h(<psk, kid, E, 'k1'>))> ), In( src )
+     ]
+    --[ New( kid, E ), Accepted( kid, E ), Start( kid, E, src ) ]->
+     [ Session( kid, E, src ) ]
+  */
+
+rule (modulo E) New_Request_Evicting:
+   [
+   !Key( kid, psk ), In( request(psk, kid, E) ), In( src ),
+   Session( kid, old, oldsrc )
+   ]
+  --[
+  New( kid, E ), Accepted( kid, E ), Start( kid, E, src ),
+  Evict( kid, old, E ), End( kid, old, oldsrc )
+  ]->
+   [ Session( kid, E, src ) ]
+
+  // loop breaker: [3]
+  /*
+  rule (modulo AC) New_Request_Evicting:
+     [
+     !Key( kid, psk ),
+     In( <kid, E, senc(<'p1', kid, E>, h(<psk, kid, E, 'k1'>))> ), In( src ),
+     Session( kid, old, oldsrc )
+     ]
+    --[
+    New( kid, E ), Accepted( kid, E ), Start( kid, E, src ),
+    Evict( kid, old, E ), End( kid, old, oldsrc )
+    ]->
+     [ Session( kid, E, src ) ]
+    // loop breaker: [3]
+  */
+
+rule (modulo E) Repeat_Request:
+   [ !Key( kid, psk ), In( request(psk, kid, E) ), In( src ) ]
+  --[ Repeat( kid, E, src ), Start( kid, E, src ) ]->
+   [ Session( kid, E, src ) ]
+
+  /*
+  rule (modulo AC) Repeat_Request:
+     [
+     !Key( kid, psk ),
+     In( <kid, E, senc(<'p1', kid, E>, h(<psk, kid, E, 'k1'>))> ), In( src )
+     ]
+    --[ Repeat( kid, E, src ), Start( kid, E, src ) ]->
+     [ Session( kid, E, src ) ]
+  */
+
+rule (modulo E) Session_Ends:
+   [ Session( kid, E, src ) ] --[ End( kid, E, src ) ]-> [ ]
+
+  /* has exactly the trivial AC variant */
+
+restriction new_means_not_accepted_before:
+  "¬(∃ kid E #i #j.
+      ((New( kid, E ) @ #i) ∧ (Accepted( kid, E ) @ #j)) ∧ (#j < #i))"
+  // safety formula
+
+  /*
+  expanded formula:
+  "¬(∃ kid E #i #j.
+      ((New( kid, E ) @ #i) ∧ (Accepted( kid, E ) @ #j)) ∧ (#j < #i))"
+  */
+
+restriction repeat_means_accepted_before:
+  "∀ kid E src #i.
+    (Repeat( kid, E, src ) @ #i) ⇒
+    (∃ #j. (Accepted( kid, E ) @ #j) ∧ (#j < #i))"
+
+  /*
+  expanded formula:
+  "∀ kid E src #i.
+    (Repeat( kid, E, src ) @ #i) ⇒
+    (∃ #j. (Accepted( kid, E ) @ #j) ∧ (#j < #i))"
+  */
+
+restriction one_live_session_per_source:
+  "∀ kid E src #i #j.
+    (((Start( kid, E, src ) @ #i) ∧ (Repeat( kid, E, src ) @ #j)) ∧
+     (#i < #j)) ⇒
+    (∃ #k. ((End( kid, E, src ) @ #k) ∧ (#i < #k)) ∧ (#k < #j))"
+
+  /*
+  expanded formula:
+  "∀ kid E src #i #j.
+    (((Start( kid, E, src ) @ #i) ∧ (Repeat( kid, E, src ) @ #j)) ∧
+     (#i < #j)) ⇒
+    (∃ #k. ((End( kid, E, src ) @ #k) ∧ (#i < #k)) ∧ (#k < #j))"
+  */
+
+lemma executable_eviction:
+  exists-trace
+  "∃ kid old E #i.
+    (Evict( kid, old, E ) @ #i) ∧ (¬(∃ #r. Reveal( kid ) @ #r))"
+/*
+guarded formula characterizing all satisfying traces:
+"∃ kid old E #i.
+  (Evict( kid, old, E ) @ #i) ∧ ∀ #r. (Reveal( kid ) @ #r) ⇒ ⊥"
+*/
+simplify
+solve( !Key( kid, psk ) ▶₀ #i )
+  case Provision
+  solve( !KU( senc(<'p1', ~kid, E>, h(<~psk, ~kid, E, 'k1'>)) ) @ #vk.4 )
+    case Client_Request
+    solve( Session( ~kid, old, oldsrc ) ▶₃ #i )
+      case New_Request
+      solve( !KU( senc(<'p1', ~kid, old>, h(<~psk, ~kid, old, 'k1'>))
+             ) @ #vk.9 )
+        case Client_Request
+        solve( !KU( ~kid ) @ #vk.4 )
+          case Client_Request
+          solve( !KU( pk(~e) ) @ #vk.7 )
+            case Client_Request
+            solve( !KU( pk(~e.1) ) @ #vk.9 )
+              case Client_Request
+              SOLVED // trace found
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma executable_copy_first:
+  exists-trace
+  "∃ kid E a b #i #j.
+    (((((New( kid, E ) @ #i) ∧ (Start( kid, E, a ) @ #i)) ∧
+       (Repeat( kid, E, b ) @ #j)) ∧
+      (#i < #j)) ∧
+     (¬(a = b))) ∧
+    (¬(∃ #r. Reveal( kid ) @ #r))"
+/*
+guarded formula characterizing all satisfying traces:
+"∃ kid E a b #i #j.
+  (New( kid, E ) @ #i) ∧
+  (Start( kid, E, a ) @ #i) ∧
+  (Repeat( kid, E, b ) @ #j)
+ ∧
+  (#i < #j) ∧ (¬(a = b)) ∧ (∀ #r. (Reveal( kid ) @ #r) ⇒ ⊥)"
+*/
+simplify
+solve( (#j.1 = #i)  ∥ (#i < #j.1) )
+  case case_1
+  solve( (#j.1 = #i)  ∥ (#i < #j.1) )
+    case case_1
+    solve( !Key( kid, psk ) ▶₀ #j )
+      case Provision
+      solve( New( ~kid, E ) @ #i )
+        case New_Request
+        solve( !Key( ~kid, psk ) ▶₀ #i )
+          case Provision
+          solve( Start( ~kid, E, a ) @ #i )
+            case New_Request
+            solve( Accepted( ~kid, E ) @ #i )
+              case New_Request
+              solve( !KU( senc(<'p1', ~kid, E>, h(<~psk, ~kid, E, 'k1'>)) ) @ #vk.4 )
+                case Client_Request
+                solve( !KU( ~kid ) @ #vk.2 )
+                  case Client_Request
+                  solve( !KU( pk(~e) ) @ #vk.4 )
+                    case Client_Request
+                    SOLVED // trace found
+                  qed
+                qed
+              qed
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma eviction_needs_genuine_request:
+  all-traces
+  "∀ kid old E #i.
+    (Evict( kid, old, E ) @ #i) ⇒
+    ((∃ #j. (ClientSent( kid, E ) @ #j) ∧ (#j < #i)) ∨
+     (∃ #r. (Reveal( kid ) @ #r) ∧ (#r < #i)))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ kid old E #i.
+  (Evict( kid, old, E ) @ #i)
+ ∧
+  (∀ #j. (ClientSent( kid, E ) @ #j) ⇒ ¬(#j < #i)) ∧
+  (∀ #r. (Reveal( kid ) @ #r) ⇒ ¬(#r < #i))"
+*/
+simplify
+solve( !Key( kid, psk ) ▶₀ #i )
+  case Provision
+  solve( !KU( senc(<'p1', ~kid, E>, h(<~psk, ~kid, E, 'k1'>)) ) @ #vk.4 )
+    case Client_Request
+    by contradiction /* from formulas */
+  next
+    case c_senc
+    solve( !KU( h(<~psk, ~kid, E, 'k1'>) ) @ #vk.8 )
+      case c_h
+      solve( !KU( ~psk ) @ #vk.13 )
+        case Reveal_PSK
+        by contradiction /* from formulas */
+      qed
+    qed
+  qed
+qed
+
+lemma one_eviction_per_request:
+  all-traces
+  "∀ kid a b E #i #j.
+    ((Evict( kid, a, E ) @ #i) ∧ (Evict( kid, b, E ) @ #j)) ⇒
+    ((#i = #j) ∨ (∃ #r. Reveal( kid ) @ #r))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ kid a b E #i #j.
+  (Evict( kid, a, E ) @ #i) ∧ (Evict( kid, b, E ) @ #j)
+ ∧
+  (¬(#i = #j)) ∧ (∀ #r. (Reveal( kid ) @ #r) ⇒ ⊥)"
+*/
+simplify
+solve( (#i < #j)  ∥ (#j < #i) )
+  case case_1
+  by contradiction /* from formulas */
+next
+  case case_2
+  by contradiction /* from formulas */
+qed
+
+/* All wellformedness checks were successful. */
+
+/*
+Generated from:
+Tamarin version 1.12.0
+Maude version 3.5.1
+Git revision: UNKNOWN, branch: UNKNOWN
+Compiled at: 2026-03-08 10:05:47.616272992 UTC
+*/
+
+end
+
+==============================================================================
+summary of summaries:
+
+analyzed: noisetftp-listener.spthy
+
+  processing time: 1.04s
+  
+  executable_eviction (exists-trace): verified (9 steps)
+  executable_copy_first (exists-trace): verified (12 steps)
+  eviction_needs_genuine_request (all-traces): verified (7 steps)
+  one_eviction_per_request (all-traces): verified (4 steps)
+
+==============================================================================

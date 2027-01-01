@@ -1,0 +1,41 @@
+== wrap under loss: 40 MiB, blksize 512 (81921 blocks), window 64, targeted first-copy drop around 65535 + 0.02% random loss
+{"run": 1, "mode": "plain", "op": "get", "rc": 0, "match": true, "s": 4.1, "proxy": "in=103435 loss=20 dup=0 reorder=0 wrapdrop=7 queuefull=746", "err": ""}
+{"run": 1, "mode": "plain", "op": "put", "rc": 0, "match": true, "s": 4.0, "proxy": "in=109028 loss=21 dup=0 reorder=0 wrapdrop=7 queuefull=2609", "err": ""}
+{"run": 1, "mode": "secure", "op": "get", "rc": 0, "match": true, "s": 4.6, "proxy": "in=131869 loss=25 dup=0 reorder=0 wrapdrop=7 queuefull=3651", "err": ""}
+{"run": 1, "mode": "secure", "op": "put", "rc": 0, "match": true, "s": 4.3, "proxy": "in=124029 loss=24 dup=0 reorder=0 wrapdrop=7 queuefull=4533", "err": ""}
+{"run": 2, "mode": "plain", "op": "get", "rc": 0, "match": true, "s": 7.8, "proxy": "in=132588 loss=33 dup=0 reorder=0 wrapdrop=7 queuefull=2459", "err": ""}
+{"run": 2, "mode": "plain", "op": "put", "rc": 0, "match": true, "s": 4.5, "proxy": "in=135119 loss=33 dup=0 reorder=0 wrapdrop=7 queuefull=4372", "err": ""}
+{"run": 2, "mode": "secure", "op": "get", "rc": 0, "match": true, "s": 6.0, "proxy": "in=144394 loss=33 dup=0 reorder=0 wrapdrop=7 queuefull=7986", "err": ""}
+{"run": 2, "mode": "secure", "op": "put", "rc": 0, "match": true, "s": 4.4, "proxy": "in=121998 loss=27 dup=0 reorder=0 wrapdrop=7 queuefull=2963", "err": ""}
+{"run": 3, "mode": "plain", "op": "get", "rc": 0, "match": true, "s": 5.8, "proxy": "in=124805 loss=28 dup=0 reorder=0 wrapdrop=7 queuefull=2072", "err": ""}
+{"run": 3, "mode": "plain", "op": "put", "rc": 0, "match": true, "s": 5.1, "proxy": "in=112223 loss=26 dup=0 reorder=0 wrapdrop=7 queuefull=1509", "err": ""}
+{"run": 3, "mode": "secure", "op": "get", "rc": 0, "match": true, "s": 4.9, "proxy": "in=119943 loss=26 dup=0 reorder=0 wrapdrop=7 queuefull=2607", "err": ""}
+{"run": 3, "mode": "secure", "op": "put", "rc": 0, "match": true, "s": 5.1, "proxy": "in=116717 loss=26 dup=0 reorder=0 wrapdrop=7 queuefull=4727", "err": ""}
+== concurrent GETs of 64 KiB, 16 ms RTT; all started together
+{"mode": "plain", "keys": "one", "clients": 1, "ok_per_run": [1, 1, 1], "errors": []}
+{"mode": "plain", "keys": "one", "clients": 4, "ok_per_run": [4, 4, 4], "errors": []}
+{"mode": "plain", "keys": "one", "clients": 8, "ok_per_run": [8, 8, 8], "errors": []}
+{"mode": "plain", "keys": "one", "clients": 16, "ok_per_run": [16, 16, 16], "errors": []}
+{"mode": "plain", "keys": "one", "clients": 32, "ok_per_run": [32, 32, 32], "errors": []}
+{"mode": "plain", "keys": "one", "clients": 64, "ok_per_run": [64, 64, 64], "errors": []}
+{"mode": "secure", "keys": "one", "clients": 1, "ok_per_run": [1, 1, 1], "errors": []}
+{"mode": "secure", "keys": "one", "clients": 4, "ok_per_run": [4, 4, 4], "errors": []}
+{"mode": "secure", "keys": "one", "clients": 8, "ok_per_run": [8, 8, 8], "errors": []}
+{"mode": "secure", "keys": "one", "clients": 16, "ok_per_run": [16, 16, 16], "errors": []}
+{"mode": "secure", "keys": "one", "clients": 32, "ok_per_run": [32, 32, 32], "errors": []}
+{"mode": "secure", "keys": "one", "clients": 64, "ok_per_run": [64, 64, 64], "errors": []}
+{"mode": "secure", "keys": "one", "clients": 128, "ok_per_run": [128, 128, 128], "errors": []}
+{"mode": "secure", "keys": "one per client", "clients": 1, "ok_per_run": [1, 1, 1], "errors": []}
+{"mode": "secure", "keys": "one per client", "clients": 4, "ok_per_run": [4, 4, 4], "errors": []}
+{"mode": "secure", "keys": "one per client", "clients": 8, "ok_per_run": [8, 8, 8], "errors": []}
+{"mode": "secure", "keys": "one per client", "clients": 16, "ok_per_run": [16, 16, 16], "errors": []}
+{"mode": "secure", "keys": "one per client", "clients": 32, "ok_per_run": [32, 32, 32], "errors": []}
+{"mode": "secure", "keys": "one per client", "clients": 64, "ok_per_run": [64, 64, 64], "errors": []}
+== peak resident memory (VmHWM, KiB) of server worker and client during a 4 MiB GET over 16 ms RTT
+{"mode": "plain", "blksize": 512, "window": 1, "server_worker": 1964, "client": 2824, "intact": 5, "server_all": [1964, 1964, 1964, 1964, 1964], "client_all": [2824, 2824, 2832, 2828, 2820]}
+{"mode": "secure", "blksize": 512, "window": 1, "server_worker": 2544, "client": 2828, "intact": 5, "server_all": [2544, 2544, 2544, 2544, 2544], "client_all": [2836, 2848, 2828, 2824, 2824]}
+{"mode": "plain", "blksize": 512, "window": 64, "server_worker": 2140, "client": 2848, "intact": 5, "server_all": [2140, 2140, 2140, 2140, 2140], "client_all": [2848, 2856, 2848, 2848, 2848]}
+{"mode": "secure", "blksize": 512, "window": 64, "server_worker": 2740, "client": 2860, "intact": 5, "server_all": [2740, 2740, 2740, 2740, 2740], "client_all": [2864, 2860, 2880, 2860, 2856]}
+{"mode": "plain", "blksize": 8192, "window": 64, "server_worker": 2872, "client": 3336, "intact": 5, "server_all": [2872, 2872, 2872, 2872, 2872], "client_all": [3332, 3336, 3328, 3344, 3340]}
+{"mode": "secure", "blksize": 8192, "window": 64, "server_worker": 3960, "client": 3352, "intact": 5, "server_all": [3960, 3960, 3960, 3960, 3960], "client_all": [3360, 3348, 3348, 3352, 3356]}
+done
