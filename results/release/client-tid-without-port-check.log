@@ -1,0 +1,7 @@
+plain  other-address          trials=50 intact=50 FORGED-ACCEPTED=0 failed=0
+plain  after-connect          trials=50 intact=50 FORGED-ACCEPTED=0 failed=0
+plain  queued-before-connect  trials=50 intact=0 FORGED-ACCEPTED=50 failed=0
+secure other-address          trials=50 intact=50 FORGED-ACCEPTED=0 failed=0
+secure after-connect          trials=50 intact=50 FORGED-ACCEPTED=0 failed=0
+secure queued-before-connect  trials=50 intact=50 FORGED-ACCEPTED=0 failed=0
+first server reply: {'OACK'}
