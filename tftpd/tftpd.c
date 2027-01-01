@@ -2994,7 +2994,7 @@ static bool sec_screen(const struct tftphdr *tp, int size, int fd,
         cp = nul + 1;
     }
     if (i != 4 || cp != end || *f[0] || !ascii_strcaseeq(f[1], "octet") ||
-        strcmp(f[2], "stftp")) {
+        strcmp(f[2], "noisetftp")) {
         (void)sendto(fd, refuse, sizeof refuse, 0, &peeraddr->sa,
                      SOCKLEN(peeraddr));
         sec_log_reject("not a secure request");
@@ -3074,9 +3074,9 @@ static struct tftphdr *sec_oack(const uint8_t *p2, size_t p2len,
     sec_pending = false;
     stftp_wipe(sec_dev.psk, sizeof sec_dev.psk);
 
-    tp = xmalloc(2 + sizeof "stftp" + strlen(value) + 1);
+    tp = xmalloc(2 + sizeof "noisetftp" + strlen(value) + 1);
     tp->th_opcode = htons(OACK);
-    p = mempcpy(tp->th_stuff, "stftp", sizeof "stftp");
+    p = mempcpy(tp->th_stuff, "noisetftp", sizeof "noisetftp");
     p = mempcpy(p, value, strlen(value) + 1);
     *oacklen = p - (char *)tp;
 

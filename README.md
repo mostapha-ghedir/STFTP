@@ -1,31 +1,32 @@
-# Supplement to "NoiseTFTP: Authenticated Encryption for TFTP with a Pre-Shared-Key Noise Handshake"
+# NoiseTFTP
 
-Code: https://github.com/mostapha-ghedir/STFTP, commit ee448e2.
+An authenticated, encrypted mode for TFTP (Noise NNpsk0, ChaCha20-Poly1305), implemented on
+tftp-hpa. Research code, not independently reviewed, not for production.
 
-Machine: virtual machine, 2 vCPU Intel Xeon 2.10 GHz, Linux 6.18, GCC 13.3.
+## Build (Linux)
 
-## Changed test scripts (`test-fixes/`)
-The test results were obtained with these three files copied over ee448e2. They change tests only:
-the slot check in `test-stftp.sh` now waits up to 2 s for finishing workers (it failed under
-AddressSanitizer), and `test-security.sh` and `tests/stftp/Makefile` link the libraries that
-`configure` selected (needed with `--with-openssl`).
+    sh autogen.sh && sh ./configure && make      # or: ./configure --with-openssl
 
-## Scripts (`scripts/`)
-The shell scripts are the drivers used for the runs and contain the paths of that machine; adapt
-them before use. `build.sh` builds, `phaseA.sh` runs the tests, `phaseB.sh` and `emu.sh` the
-measurements, `nf.sh` the network fuzzer. The Python programs take a build tree as argument
-(`gcc -O2 imp.c -o imp` first; `extra.py` creates the keys and files used by `replay.py` and
-`evict.py`). Loopback, amplification and legitimate-client scripts are in `experiments/` of the
-repository; the emulated-delay programs are in `bench/`.
+## Use
 
-## Results (`results/`)
-Runs on ee448e2. `earlier/` holds runs on a673e5d, cited in the paper for comparison.
-`netfuzz.log`: sanitizer build, 6 rounds of 3,000. `evicted.log`: 16 clients, all succeeded.
-`tamarin/`: window model, listener model and the broken listener variant. No log of the broken
-window variant was kept; it reported `delivered_once` falsified (trace found, 3270 steps) with
-`--prove=delivered_once --stop-on-trace=BFS`. Logs of the other five models are in the repository.
+Key files must not be readable by group or others.
 
-Two-machine and libFuzzer figures in the paper were reported by the author; their raw logs are
-not included.
+    server keys:  kid(16 hex) psk(64 hex) rights(r|w|rw) directory max_size
+    client key:   kid(16 hex) psk(64 hex)
+    tftpd --key-file server.keys /srv/tftp
+    tftp  --key-file client.key SERVER -c get boot.img
 
-Check integrity with `sha256sum -c SHA256SUMS`.
+## Layout
+
+| Directory | Content |
+|---|---|
+| `common/`, `tftp/`, `tftpd/` | implementation |
+| `docs/S-TFTP.md` | protocol notes |
+| `tests/` | unit, end-to-end and security tests |
+| `tamarin/` | formal models |
+| `fuzz/` | fuzz targets and campaign script |
+| `bench/` | delay relay, plain vs secure benchmark, Cortex-M4 footprint |
+| `experiments/`, `scripts/` | measurement scripts; `scripts/` holds the drivers of the paper's runs (paths of that machine) |
+| `results/` | raw results; `results/README.md` says which commit each belongs to |
+
+`README` and `README.security` are the original tftp-hpa files.

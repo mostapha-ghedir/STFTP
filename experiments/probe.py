@@ -10,7 +10,7 @@ def server(port,sec):
     p=subprocess.Popen([tftpd,'--foreground','--user','root','--address',f'127.0.0.1:{port}']+(['--key-file',D+'/k'] if sec else ['--secure'])+[D+'/root'],stderr=subprocess.DEVNULL); time.sleep(.5); return p
 def secreq(name,op=1):
     m=Handshake(psk,op,kid).write_msg1(name+b'\0octet\0')
-    return struct.pack('!H',op)+b'\0octet\0stftp\0'+base64.urlsafe_b64encode(b'\1'+kid+m).rstrip(b'=')+b'\0'
+    return struct.pack('!H',op)+b'\0octet\0noisetftp\0'+base64.urlsafe_b64encode(b'\1'+kid+m).rstrip(b'=')+b'\0'
 def probe(req,port,dur=40):
     s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(req,('127.0.0.1',port)); t0=time.time(); got=[]
     while time.time()-t0<dur:

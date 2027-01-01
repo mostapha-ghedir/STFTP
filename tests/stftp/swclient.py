@@ -15,7 +15,7 @@ def request_datagram(kid, psk, op, name, opts=b""):
     hs = Handshake(psk, op, kid)
     p1 = name.encode() + b"\0octet\0" + opts
     value = b64(b"\x01" + kid + hs.write_msg1(p1))
-    return b"\0" + bytes([op]) + b"\0octet\0stftp\0" + value.encode() + b"\0", hs
+    return b"\0" + bytes([op]) + b"\0octet\0noisetftp\0" + value.encode() + b"\0", hs
 
 class Session:
     def __init__(self, port, kid, psk, op, name, opts=b"", timeout=3.0, wait_oack=True):
@@ -27,8 +27,8 @@ class Session:
         if not wait_oack:
             return
         d, self.peer = self.sock.recvfrom(2048)
-        assert d[:8] == b"\0\6stftp\0" and d[-1] == 0, d[:20]
-        self.options = unpad_p2(hs.read_msg2(b64d(d[8:-1].decode())))
+        assert d[:12] == b"\0\6noisetftp\0" and d[-1] == 0, d[:20]
+        self.options = unpad_p2(hs.read_msg2(b64d(d[12:-1].decode())))
         self.kcs, self.ksc = hs.split()
 
     def send(self, op, seq, payload=b""):

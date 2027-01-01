@@ -118,6 +118,19 @@ static bool address_match(const union sock_addr *a, const union sock_addr *b)
     }
 }
 
+/*
+ * The transfer ID is the peer's port.  connect() filters datagrams only as
+ * they arrive, so one already queued can still come from another port.
+ */
+static bool port_match(const union sock_addr *a, const union sock_addr *b)
+{
+#ifdef HAVE_IPV6
+    if (a->sa.sa_family == AF_INET6)
+        return a->s6.sin6_port == b->s6.sin6_port;
+#endif
+    return a->si.sin_port == b->si.sin_port;
+}
+
 static int client_recv_time(void *packet, int length, union sock_addr *from,
                             uintmax_t *timeout_us_p)
 {
@@ -134,7 +147,8 @@ static int client_recv_time(void *packet, int length, union sock_addr *from,
         }
     } while (n < 2 ||
              !(address_match(&peer.addr, from) ||
-               (!peer.connected && copt.unsafe)));
+               (!peer.connected && copt.unsafe)) ||
+             (peer.connected && !port_match(&peer.addr, from)));
 
     if (!peer.connected && !SEC_PENDING) {
         peer.addr = *from;
@@ -229,11 +243,11 @@ static int sec_open_oack(struct tftphdr *tp, int n, int size,
     cp = (const char *)&tp->th_stuff;
     end = (const char *)tp + n;
     sec_note_error(tp, n);
-    if (size < 2 || n < 2 + (int)sizeof "stftp" + 1 ||
+    if (size < 2 || n < 2 + (int)sizeof "noisetftp" + 1 ||
         ntohs(tp->th_opcode) != OACK || end[-1] ||
-        memcmp(cp, "stftp", sizeof "stftp") || sec.s.active)
+        memcmp(cp, "noisetftp", sizeof "noisetftp") || sec.s.active)
         return -1;
-    cp += sizeof "stftp";
+    cp += sizeof "noisetftp";
     if (cp + strlen(cp) + 1 != end ||
         stftp_client_finish(&sec.hs, cp, p2, &p2len, &next) ||
         p2len > (size_t)(size - 2)) {
@@ -261,7 +275,7 @@ static int sec_open_oack(struct tftphdr *tp, int n, int size,
 /* Turn a plain request into the secure form */
 static int sec_wrap_request(struct tftphdr **pkt, int size, int request)
 {
-    static const char outer[] = "\0octet\0stftp";
+    static const char outer[] = "\0octet\0noisetftp";
     char value[STFTP_MAX_VALUE];
     struct tftphdr *tp;
     char *p;

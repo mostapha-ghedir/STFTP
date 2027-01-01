@@ -79,7 +79,7 @@ static size_t frame_request(uint8_t *o, int op, const char *value)
     size_t n = 0, l = strlen(value) + 1;
 
     o[n++] = 0; o[n++] = op; o[n++] = 0;
-    memcpy(o + n, "octet\0stftp\0", 12); n += 12;
+    memcpy(o + n, "octet\0noisetftp\0", 16); n += 16;
     memcpy(o + n, value, l);
     return n + l;
 }
@@ -88,9 +88,9 @@ static size_t frame_oack(uint8_t *o, const char *value)
 {
     size_t l = strlen(value) + 1;
 
-    memcpy(o, "\0\6stftp\0", 8);
-    memcpy(o + 8, value, l);
-    return 8 + l;
+    memcpy(o, "\0\6noisetftp\0", 12);
+    memcpy(o + 12, value, l);
+    return 12 + l;
 }
 
 static void p2_check(const char *name, int ok)

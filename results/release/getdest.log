@@ -1,0 +1,10 @@
+PASS new file
+PASS mode 0600 is kept
+PASS failed get keeps the old file
+PASS symbolic link stays a link
+PASS dangling link is followed
+PASS hard links stay linked
+PASS FIFO stays a FIFO
+PASS device node stays a device
+PASS owner is kept
+PASS no temporary files left

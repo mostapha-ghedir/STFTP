@@ -20,11 +20,11 @@ for op in (1, 2):
     cli = Handshake(PSK, op, KID, esk=X25519PrivateKey.from_private_bytes(EC))
     msg1 = cli.write_msg1(p1)
     value = b64(b"\x01" + KID + msg1)
-    rq = b"\0" + bytes([op]) + b"\0octet\0stftp\0" + value.encode() + b"\0"
+    rq = b"\0" + bytes([op]) + b"\0octet\0noisetftp\0" + value.encode() + b"\0"
     srv = Handshake(PSK, op, KID, esk=X25519PrivateKey.from_private_bytes(ES))
     assert srv.read_msg1(msg1) == p1
     msg2 = srv.write_msg2(pad_p2(p2))
-    oack = b"\0\6stftp\0" + b64(msg2).encode() + b"\0"
+    oack = b"\0\6noisetftp\0" + b64(msg2).encode() + b"\0"
     assert unpad_p2(cli.read_msg2(msg2)) == p2
     kcs, ksc = cli.split()
     assert (kcs, ksc) == tuple(srv.split())

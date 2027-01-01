@@ -23,7 +23,7 @@ static const char *names[] = { "a", "exists", "missing", "../etc/passwd", "sub/.
     "x\x01\xff", "dir/", ".", "..", "exists/", "a//b", "-", "CON", "\xc3\xa9" };
 static const char *modes[] = { "octet", "netascii", "mail", "OCTET", "", "binary" };
 static const char *opts[] = { "blksize", "tsize", "timeout", "windowsize", "rollover", "utimeout",
-    "BLKSIZE", "multicast", "stftp", "", "blksize2", "tsize " };
+    "BLKSIZE", "multicast", "noisetftp", "", "blksize2", "tsize " };
 static const char *vals[] = { "0", "1", "7", "8", "512", "1428", "65464", "65465", "65535", "65536", "4294967296",
     "-1", "99999999999999999999", "abc", "", "0x10", "1e9", " 5", "5 ", "+3", "00000000000000000000000000512" };
 
@@ -121,7 +121,7 @@ int main(int argc, char **argv)
             if (rnd() % 8 == 0) rl = put(req, rl, PICK(names), sizeof req); else req[rl++] = 0;
             rl = put(req, rl, rnd() % 8 ? "octet" : PICK(modes), sizeof req);
             if (rnd() % 8 == 0) { rl = put(req, rl, "blksize", sizeof req); rl = put(req, rl, PICK(vals), sizeof req); }
-            rl = put(req, rl, rnd() % 20 ? "stftp" : PICK(opts), sizeof req);
+            rl = put(req, rl, rnd() % 20 ? "noisetftp" : PICK(opts), sizeof req);
             rl = put(req, rl, value, sizeof req);
             if (kind == 8 || rnd() % 10 == 0) {                 /* damage the datagram */
                 int flips = 1 + rnd() % 4;
@@ -139,8 +139,8 @@ int main(int argc, char **argv)
             size_t p2n;
 
             oack++;
-            if (!memcmp(in + 2, "stftp", 6) && !in[n - 1] &&
-                !stftp_client_finish(&hs, (char *)in + 8, p2, &p2n, &s) && rnd() % 4) {
+            if (!memcmp(in + 2, "noisetftp", 10) && !in[n - 1] &&
+                !stftp_client_finish(&hs, (char *)in + 12, p2, &p2n, &s) && rnd() % 4) {
                 uint8_t pkt[1500], w[1600];
                 int k, bursts = 1 + rnd() % 4;
 

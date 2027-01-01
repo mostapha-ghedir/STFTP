@@ -7,7 +7,7 @@ s=subprocess.Popen([B+'/tftpd/tftpd','--foreground','--user','root','--address',
 def cpu(): f=open(f'/proc/{s.pid}/stat').read().split(') ')[1].split(); return (int(f[11])+int(f[12]))/os.sysconf('SC_CLK_TCK')
 def forged():
     v=base64.urlsafe_b64encode(b'\1'+kid+os.urandom(63)).rstrip(b'=')
-    return b'\0\1\0octet\0stftp\0'+v+b'\0'
+    return b'\0\1\0octet\0noisetftp\0'+v+b'\0'
 def flood(rate,dur,c):
     so=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); r=forged(); t0=time.time(); n=0
     while time.time()-t0<dur:

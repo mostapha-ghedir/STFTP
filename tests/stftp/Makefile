@@ -1,7 +1,9 @@
 TEST = test-vectors test-record test-packets test-seq test-error
 
 CFLAGS = -fsanitize=address,undefined -g -O1 -Wall -Wextra -I../../common -I../.. -I../../config -DSTFTP_TEST
-LDFLAGS = -fsanitize=address,undefined
+# libcrypto, if ./configure --with-openssl asked for it
+LDFLAGS = -fsanitize=address,undefined \
+	$(shell sed -n 's/^LIBS *= *//p' ../../config/MCONFIG 2>/dev/null)
 
 SRCS = ../../common/stftp.c ../../common/stftp-noise.c ../../common/crypto/monocypher.c ../../common/crypto/blake2s-ref.c
 

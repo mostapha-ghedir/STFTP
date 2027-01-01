@@ -61,8 +61,8 @@ int main(int argc, char **argv)
     req[rlen++] = 0;
     req[rlen++] = op;
     req[rlen++] = 0;                    /* empty filename */
-    memcpy(req + rlen, "octet\0stftp", 12);
-    rlen += 12;
+    memcpy(req + rlen, "octet\0noisetftp", 16);
+    rlen += 16;
     memcpy(req + rlen, value, strlen(value) + 1);
     rlen += strlen(value) + 1;
 
@@ -79,8 +79,8 @@ int main(int argc, char **argv)
         if (n < 4)
             continue;
         if (in[1] == 6) {
-            if (n < 9 || memcmp(in + 2, "stftp", 6) || in[n - 1] ||
-                stftp_client_finish(&hs, (char *)in + 8, p2, &p2len, &s))
+            if (n < 13 || memcmp(in + 2, "noisetftp", 10) || in[n - 1] ||
+                stftp_client_finish(&hs, (char *)in + 12, p2, &p2len, &s))
                 continue;
             printf("OACK len=%d options=", n);
             for (i = 0; i < p2len; i++)
