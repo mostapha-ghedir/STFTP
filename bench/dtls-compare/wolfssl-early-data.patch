@@ -1,0 +1,13 @@
+diff --git a/src/tls13.c b/src/tls13.c
+index b860c19..c84c765 100644
+--- a/src/tls13.c
++++ b/src/tls13.c
+@@ -13444,7 +13444,7 @@ int wolfSSL_connect_TLSv13(WOLFSSL* ssl)
+ 
+         case WAIT_FINISHED_ACK:
+             if (ssl->options.dtls) {
+-                while (ssl->options.serverState != SERVER_FINISHED_ACKED) {
++                while (!getenv("CMP_EARLY") && ssl->options.serverState != SERVER_FINISHED_ACKED) {
+                     if ((ssl->error = ProcessReply(ssl)) < 0) {
+                         WOLFSSL_ERROR(ssl->error);
+                         return WOLFSSL_FATAL_ERROR;

@@ -1,0 +1,33 @@
+## wire and native time
+noise size=0 blk=512 n=50 first_ms=0.475 total_ms=0.485 cpu_ms=0.263 tx_dgrams=3 tx_bytes=174 rx_dgrams=2 rx_bytes=268
+dtls-nocookie size=0 blk=512 n=50 first_ms=0.506 total_ms=0.517 cpu_ms=0.334 tx_dgrams=5 tx_bytes=358 rx_dgrams=6 rx_bytes=321
+dtls size=0 blk=512 n=50 first_ms=0.536 total_ms=0.551 cpu_ms=0.360 tx_dgrams=6 tx_bytes=619 rx_dgrams=7 rx_bytes=465
+noise size=1048576 blk=512 n=20 first_ms=0.526 total_ms=66.335 cpu_ms=31.628 tx_dgrams=2051 tx_bytes=41134 rx_dgrams=2050 rx_bytes=1089804
+dtls-nocookie size=1048576 blk=512 n=20 first_ms=0.558 total_ms=69.636 cpu_ms=34.648 tx_dgrams=2053 tx_bytes=53606 rx_dgrams=2054 rx_bytes=1102145
+dtls size=1048576 blk=512 n=20 first_ms=0.640 total_ms=74.414 cpu_ms=36.202 tx_dgrams=2054 tx_bytes=53867 rx_dgrams=2055 rx_bytes=1102289
+noise size=1048576 blk=1428 n=20 first_ms=0.540 total_ms=28.209 cpu_ms=13.394 tx_dgrams=737 tx_bytes=14855 rx_dgrams=736 rx_bytes=1063524
+dtls-nocookie size=1048576 blk=1428 n=20 first_ms=0.575 total_ms=30.028 cpu_ms=14.722 tx_dgrams=739 tx_bytes=19443 rx_dgrams=740 rx_bytes=1067982
+dtls size=1048576 blk=1428 n=20 first_ms=0.620 total_ms=30.113 cpu_ms=14.922 tx_dgrams=740 tx_bytes=19704 rx_dgrams=741 rx_bytes=1068126
+## instructions: IR proto size blk sessions client server
+IR noise 0 512 1 3166481 3151206
+IR dtls-nocookie 0 512 1 3894572 3872896
+IR dtls 0 512 1 4003609 3971083
+IR noise 0 512 21 58689462 58555760
+IR dtls-nocookie 0 512 21 73843606 73588045
+IR dtls 0 512 21 76120775 75656081
+IR noise 1048576 512 1 53761226 52712218
+IR dtls-nocookie 1048576 512 1 77641501 71293505
+IR dtls 1048576 512 1 77750685 71391693
+IR noise 1048576 512 3 160500086 157374064
+IR dtls-nocookie 1048576 512 3 232128498 213105182
+IR dtls 1048576 512 3 232455273 213400253
+IR noise 1048576 1428 1 44044914 42989169
+IR dtls-nocookie 1048576 1428 1 58246232 52210588
+IR dtls 1048576 1428 1 58355349 52308790
+IR noise 1048576 1428 3 131351542 128205464
+IR dtls-nocookie 1048576 1428 3 173942618 155856219
+IR dtls 1048576 1428 3 174268858 156151354
+## peak heap and stack, bytes (1 MiB, blk 512)
+MEM noise client heap_peak=3056 stack_peak=7680 | server heap_peak=3520 stack_peak=7680
+MEM dtls-nocookie client heap_peak=11840 stack_peak=4144 | server heap_peak=11960 stack_peak=4096
+MEM dtls client heap_peak=12264 stack_peak=4216 | server heap_peak=12320 stack_peak=4096

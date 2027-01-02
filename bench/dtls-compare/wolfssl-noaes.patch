@@ -1,0 +1,64 @@
+diff --git a/src/dtls13.c b/src/dtls13.c
+index c4e2b61..0b4849f 100644
+--- a/src/dtls13.c
++++ b/src/dtls13.c
+@@ -2083,6 +2083,7 @@ end:
+     return ret;
+ }
+ 
++#ifndef NO_AES
+ static int Dtls13InitAesCipher(WOLFSSL* ssl, RecordNumberCiphers* cipher,
+     const byte* key, word16 keySize)
+ {
+@@ -2106,6 +2107,8 @@ static int Dtls13InitAesCipher(WOLFSSL* ssl, RecordNumberCiphers* cipher,
+     return wc_AesSetKey(cipher->aes, key, keySize, NULL, AES_ENCRYPTION);
+ }
+ 
++#endif /* !NO_AES */
++
+ #ifdef HAVE_CHACHA
+ static int Dtls13InitChaChaCipher(RecordNumberCiphers* c, byte* key,
+     word16 keySize, void* heap)
+@@ -2455,7 +2458,11 @@ int Dtls13SetRecordNumberKeys(WOLFSSL* ssl, enum encrypt_side side)
+         ssl->specs.bulk_cipher_algorithm == wolfssl_aes_ccm) {
+ 
+         if (enc) {
++#ifndef NO_AES
+             ret = Dtls13InitAesCipher(ssl, enc, encKey, ssl->specs.key_size);
++#else
++            ret = NOT_COMPILED_IN;
++#endif
+             if (ret != 0)
+                 return ret;
+ #ifdef WOLFSSL_DEBUG_TLS
+@@ -2465,7 +2472,11 @@ int Dtls13SetRecordNumberKeys(WOLFSSL* ssl, enum encrypt_side side)
+         }
+ 
+         if (dec) {
++#ifndef NO_AES
+             ret = Dtls13InitAesCipher(ssl, dec, decKey, ssl->specs.key_size);
++#else
++            ret = NOT_COMPILED_IN;
++#endif
+             if (ret != 0)
+                 return ret;
+ #ifdef WOLFSSL_DEBUG_TLS
+diff --git a/src/internal.c b/src/internal.c
+index c74bcf3..edbf7c0 100644
+--- a/src/internal.c
++++ b/src/internal.c
+@@ -3169,12 +3169,14 @@ void FreeCiphers(WOLFSSL* ssl)
+ 
+ #ifdef WOLFSSL_DTLS13
+ #ifdef BUILD_AES
++#ifndef NO_AES
+     wc_AesFree(ssl->dtlsRecordNumberEncrypt.aes);
+     wc_AesFree(ssl->dtlsRecordNumberDecrypt.aes);
+     XFREE(ssl->dtlsRecordNumberEncrypt.aes, ssl->heap, DYNAMIC_TYPE_CIPHER);
+     XFREE(ssl->dtlsRecordNumberDecrypt.aes, ssl->heap, DYNAMIC_TYPE_CIPHER);
+     ssl->dtlsRecordNumberEncrypt.aes = NULL;
+     ssl->dtlsRecordNumberDecrypt.aes = NULL;
++#endif
+ #endif /* BUILD_AES */
+ #ifdef HAVE_CHACHA
+     XFREE(ssl->dtlsRecordNumberEncrypt.chacha, ssl->heap, DYNAMIC_TYPE_CIPHER);
